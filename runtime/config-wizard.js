@@ -36,6 +36,8 @@ const _wizardFiveHourEst = {
   isPrior: false,
   remainingTokens: 420000,
   totalTokens: 600000,
+  remainingUsd: 140,
+  totalUsd: 200,
   remainingFraction: 0.7,
   exhausted: false,
 };
@@ -46,6 +48,8 @@ const _wizardWeeklyEst = {
   isPrior: false,
   remainingTokens: 3400000,
   totalTokens: 4000000,
+  remainingUsd: 680,
+  totalUsd: 800,
   remainingFraction: 0.85,
   exhausted: false,
 };
@@ -308,6 +312,14 @@ function buildMenuItems(wizardState, callbacks = {}) {
       getValue: () => getIconSetLabel(config.display),
       toggle: () => {
         cycleIconSet(config.display);
+      },
+    },
+    {
+      key: 'showQuotaBudget',
+      label: 'Show Quota Budget ($)',
+      getValue: () => (config.display.showQuotaBudget !== false ? 'Enabled' : 'Disabled'),
+      toggle: () => {
+        config.display.showQuotaBudget = config.display.showQuotaBudget !== false ? false : true;
       },
     },
     {

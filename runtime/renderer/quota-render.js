@@ -13,9 +13,15 @@ const {
   formatQuotaPercent,
 } = require('./format.js');
 const { pickCriticalWindow, classifyQuotaWindow, isObservationExpired } = require('../quota/models.js');
+const { formatUsd } = require('../cost.js');
 
 const ANSI_STRIP_RE = /\x1b\[[0-?]*[ -/]*[@-~]/g;
 const MAX_CAPACITY_LINE_COLS = 78;
+const BUCKET_DISPLAY_LABELS = {
+  google: 'Google',
+  claude: 'Claude',
+  argon: 'Argon',
+};
 
 /**
  * Estimate visible terminal column width (CJK / wide chars = 2, others = 1).
@@ -48,6 +54,88 @@ function visibleColumnWidth(str) {
 function formatCalibratingPercent(fraction) {
   const pct = Math.max(0, (Number(fraction) || 0) * 100);
   return pct.toFixed(1).replace(/\.0$/, '');
+}
+
+/**
+ * Render the 5h & Weekly Available Quota Budget ($) line for table / models modes.
+ * Bucket-level USD capacity is invariant across model switches and cache hit ratios.
+ *
+ * @param {Object|null} quotaCapacity
+ * @param {Object} ctx
+ * @param {Object} [options]
+ * @returns {string}
+ */
+function renderQuotaBudgetLine(quotaCapacity, ctx, options = {}) {
+  if (!quotaCapacity || typeof quotaCapacity !== 'object') return '';
+
+  const five = quotaCapacity.fiveHour || null;
+  const week = quotaCapacity.weekly || null;
+  const hasFiveUsd = five?.status === 'ready' && typeof five.totalUsd === 'number' && Number.isFinite(five.totalUsd);
+  const hasWeekUsd = week?.status === 'ready' && typeof week.totalUsd === 'number' && Number.isFinite(week.totalUsd);
+  const hasReadyUsd = hasFiveUsd || hasWeekUsd;
+  const hasCalibrating = Boolean(options.allowCalibrating) && (five?.status === 'calibrating' || week?.status === 'calibrating');
+
+  if (!hasReadyUsd && !hasCalibrating) return '';
+
+  const colors = ctx?.colors || {};
+  const cyan = colors.cyan || '';
+  const reset = colors.reset || '';
+  const gray = colors.gray || '';
+  const red = colors.red || '';
+  const yellow = colors.yellow || '';
+  const dim = colors.dim || '';
+  const glyph = ctx?.glyph || { vbar: '│', ellipsis: '…' };
+  const thresholds = ctx?.thresholds || { warnThresh: 0.7, critThresh: 0.9 };
+  const unicode = ctx?.unicode !== undefined ? Boolean(ctx.unicode) : glyph.vbar === '│';
+  const text = ctx?.text || LANGUAGE_TEXT.en;
+
+  const approx = unicode ? '≈' : '~';
+  const budgetLabel = text.budgetLabel || 'Budget';
+  const fiveShort = text.fiveHourShort || '5h';
+  const weekShort = text.weekShort || 'week';
+  const calibratingLabel = text.estCalibrating || 'calibrating';
+
+  const rawBucket = String(quotaCapacity.bucket || '').toLowerCase();
+  const bucketLabel = BUCKET_DISPLAY_LABELS[rawBucket] || sanitizeTerminalText(quotaCapacity.bucket || '', 16);
+  const labelSegment = bucketLabel ? ` (${cyan}${bucketLabel}${gray})` : '';
+  const prefix = `  ${gray}${approx} ${budgetLabel}${labelSegment}:${reset} `;
+
+  if (!hasReadyUsd && hasCalibrating) {
+    let target = null;
+    if (five?.status === 'calibrating' && week?.status === 'calibrating') {
+      const fiveRatio = (five.observedDeltaQ || 0) / (five.minDeltaQ || 0.02);
+      const weekRatio = (week.observedDeltaQ || 0) / (week.minDeltaQ || 0.01);
+      target = fiveRatio >= weekRatio ? five : week;
+    } else {
+      target = five?.status === 'calibrating' ? five : week;
+    }
+    const obsPct = formatCalibratingPercent(target.observedDeltaQ);
+    const minPct = formatCalibratingPercent(target.minDeltaQ || 0.02);
+    return `${prefix}${gray}${calibratingLabel} (${obsPct}%/${minPct}%)${reset}`;
+  }
+
+  const formatBudgetSegment = (winLabel, win, hasUsd) => {
+    if (!hasUsd || !win) {
+      return `${gray}${winLabel} --${reset}`;
+    }
+    const totalStr = formatUsd(win.totalUsd);
+    const star = win.isPrior ? `${dim}*${reset}` : '';
+    if (win.exhausted || win.remainingUsd === 0) {
+      return `${gray}${winLabel} ${red}$0${gray}/${totalStr}${star}${reset}`;
+    }
+    const remStr = formatUsd(win.remainingUsd);
+    const pct = Number.isFinite(win.remainingFraction) ? win.remainingFraction * 100 : 100;
+    const valColor = pct <= (1 - thresholds.critThresh) * 100
+      ? red
+      : pct <= (1 - thresholds.warnThresh) * 100
+        ? yellow
+        : gray;
+    return `${gray}${winLabel} ${valColor}~${remStr}${gray}/${totalStr}${star}${reset}`;
+  };
+
+  const fivePart = formatBudgetSegment(fiveShort, five, hasFiveUsd);
+  const weekPart = formatBudgetSegment(weekShort, week, hasWeekUsd);
+  return `${prefix}${fivePart} ${gray}${glyph.vbar}${reset} ${weekPart}`;
 }
 
 /**
@@ -382,12 +470,14 @@ function createQuotaRenderers(ctx) {
     renderQuotaColumn,
     renderProviderQuotaTable,
     renderCompactQuotaLine,
+    renderQuotaBudgetLine: (quotaCapacity, opts) => renderQuotaBudgetLine(quotaCapacity, ctx, opts),
     renderQuotaCapacityLine: (quotaCapacity) => renderQuotaCapacityLine(quotaCapacity, ctx),
   };
 }
 
 module.exports = {
   createQuotaRenderers,
+  renderQuotaBudgetLine,
   renderQuotaCapacityLine,
   visibleColumnWidth,
 };

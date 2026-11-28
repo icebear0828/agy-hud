@@ -8,6 +8,7 @@ const {
   resolveAntigravityPath,
 } = require('./paths.js');
 const { FIVE_HOUR_WINDOW_THRESHOLD_MS } = require('./quota/models.js');
+const { getModelPricing } = require('./cost.js');
 
 function getGeminiHome() {
   const home = process.env.HOME || process.env.USERPROFILE || os.homedir();
@@ -220,6 +221,132 @@ function lineMayContainRateLimit(line) {
   );
 }
 
+function classifyTranscriptBucket(modelStr) {
+  if (!modelStr || typeof modelStr !== 'string') return null;
+  if (/image/i.test(modelStr)) return null;
+  if (/argon/i.test(modelStr)) return 'argon';
+  if (/claude|sonnet|opus|haiku|gpt/i.test(modelStr)) return 'claude';
+  if (/gemini|\b(?:carbon|neon|hydrogen)\b/i.test(modelStr)) return 'google';
+  return null;
+}
+
+function nonNegToken(val) {
+  return typeof val === 'number' && Number.isFinite(val) && val >= 0 ? val : null;
+}
+
+function extractStepTokenUsage(entry, fallbackModel) {
+  if (!entry || typeof entry !== 'object') return null;
+  const isStepUsageEntry =
+    entry.type === 'PLANNER_RESPONSE' ||
+    entry.type === 'CHECKPOINT' ||
+    (entry.source === 'MODEL' && !isContextWindow(entry) && !isContextWindow(entry.context_window));
+  if (!isStepUsageEntry) return null;
+
+  const inTok = nonNegToken(entry.input_tokens);
+  const cacheReadTok = nonNegToken(entry.cache_read_tokens) ?? nonNegToken(entry.cache_read_input_tokens);
+  const cacheWriteTok = nonNegToken(entry.cache_creation_tokens) ?? nonNegToken(entry.cache_creation_input_tokens);
+  const outTok = nonNegToken(entry.output_tokens);
+
+  if (inTok === null && cacheReadTok === null && cacheWriteTok === null && outTok === null) {
+    return null;
+  }
+
+  const uncachedIn = inTok ?? 0;
+  const cacheRead = cacheReadTok ?? 0;
+  const cacheWrite = cacheWriteTok ?? 0;
+  const out = outTok ?? 0;
+  const model = (typeof entry.model === 'string' && entry.model.trim())
+    ? entry.model.trim()
+    : (fallbackModel || 'gemini-4-carbon');
+  const pricing = getModelPricing(model);
+  const costUsd = (
+    (uncachedIn + cacheWrite) * pricing.input +
+    cacheRead * pricing.cacheRead +
+    out * pricing.output
+  ) / 1_000_000;
+  const ts = entry.created_at ? Date.parse(entry.created_at) : null;
+
+  return {
+    uncachedIn,
+    cacheRead,
+    cacheWrite,
+    out,
+    model,
+    bucket: classifyTranscriptBucket(model),
+    costUsd: Number.isFinite(costUsd) && costUsd >= 0 ? costUsd : 0,
+    ts: ts !== null && Number.isFinite(ts) ? ts : null,
+  };
+}
+
+/**
+ * Scan `<rootDir>/brain/<convId>/.system_generated/logs/transcript.jsonl` files
+ * modified at or after `minMtimeMs` for one-time ledger migration / cold-start backfill.
+ *
+ * @param {string} rootDir
+ * @param {number} [minMtimeMs=0]
+ * @returns {Array<{ convId: string, lastTs: number, totalCostUsd: number, steps: Array<Object> }>}
+ */
+function scanBrainTranscriptSteps(rootDir, minMtimeMs = 0) {
+  if (!rootDir || typeof rootDir !== 'string') return [];
+  const brainDir = path.join(rootDir, 'brain');
+  let entries;
+  try {
+    if (!fs.existsSync(brainDir)) return [];
+    entries = fs.readdirSync(brainDir);
+  } catch {
+    return [];
+  }
+
+  const results = [];
+  for (const convId of entries) {
+    const transcriptFile = path.join(brainDir, convId, '.system_generated', 'logs', 'transcript.jsonl');
+    let stat;
+    try {
+      stat = fs.statSync(transcriptFile);
+    } catch {
+      continue;
+    }
+    if (minMtimeMs > 0 && stat.mtimeMs < minMtimeMs) continue;
+
+    let raw;
+    try {
+      raw = fs.readFileSync(transcriptFile, 'utf8');
+    } catch {
+      continue;
+    }
+
+    let lastModel = '';
+    let lastTs = stat.mtimeMs;
+    let totalCostUsd = 0;
+    const steps = [];
+
+    for (const line of raw.split('\n')) {
+      if (!line.trim() || !line.includes('tokens')) continue;
+      try {
+        const parsed = JSON.parse(line);
+        if (typeof parsed.model === 'string' && parsed.model.trim()) {
+          lastModel = parsed.model.trim();
+        }
+        const step = extractStepTokenUsage(parsed, lastModel);
+        if (!step) continue;
+        totalCostUsd += step.costUsd;
+        if (step.ts !== null && step.ts > lastTs) lastTs = step.ts;
+        steps.push(step);
+      } catch {}
+    }
+
+    if (steps.length > 0) {
+      results.push({
+        convId,
+        lastTs,
+        totalCostUsd,
+        steps,
+      });
+    }
+  }
+  return results;
+}
+
 async function getSessionState(transcriptPath, customCwd = null, options = {}) {
   let steps = 0;
   let branch = 'main';
@@ -230,16 +357,32 @@ async function getSessionState(transcriptPath, customCwd = null, options = {}) {
   let totalApiDurationMs = 0;
   let lastStepTimeMs = null;
   let sessionStartedAt = null;
+  let transcriptTotals = null;
 
   if (typeof transcriptPath === 'string' && transcriptPath) {
     try {
       const fileContent = fs.readFileSync(transcriptPath, 'utf8');
+      let lastSeenModel = typeof options?.fallbackModel === 'string' ? options.fallbackModel : '';
+      const accum = {
+        stepsWithUsage: 0,
+        uncachedIn: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        out: 0,
+        costUsd: 0,
+        lastTurn: null,
+        byBucket: {},
+        steps: [],
+      };
       for (const line of fileContent.split('\n')) {
         if (!line.trim()) continue;
         try {
           const entry = JSON.parse(line);
           if (entry.step_index > steps) {
             steps = entry.step_index;
+          }
+          if (typeof entry.model === 'string' && entry.model.trim()) {
+            lastSeenModel = entry.model.trim();
           }
           const entryTimeMs = entry.created_at ? Date.parse(entry.created_at) : null;
           if (entryTimeMs !== null && Number.isFinite(entryTimeMs)) {
@@ -250,6 +393,42 @@ async function getSessionState(transcriptPath, customCwd = null, options = {}) {
               totalApiDurationMs += (entryTimeMs - lastStepTimeMs);
             }
             lastStepTimeMs = entryTimeMs;
+          }
+          const stepUsage = extractStepTokenUsage(entry, lastSeenModel);
+          if (stepUsage) {
+            accum.stepsWithUsage += 1;
+            accum.uncachedIn += stepUsage.uncachedIn;
+            accum.cacheRead += stepUsage.cacheRead;
+            accum.cacheWrite += stepUsage.cacheWrite;
+            accum.out += stepUsage.out;
+            accum.costUsd += stepUsage.costUsd;
+            accum.lastTurn = {
+              input_tokens: stepUsage.uncachedIn,
+              cache_read_input_tokens: stepUsage.cacheRead,
+              cache_creation_input_tokens: stepUsage.cacheWrite,
+              output_tokens: stepUsage.out,
+            };
+            accum.steps.push(stepUsage);
+            if (stepUsage.bucket) {
+              if (!accum.byBucket[stepUsage.bucket]) {
+                accum.byBucket[stepUsage.bucket] = {
+                  uncachedIn: 0,
+                  cacheRead: 0,
+                  cacheWrite: 0,
+                  out: 0,
+                  costUsd: 0,
+                };
+              }
+              const b = accum.byBucket[stepUsage.bucket];
+              b.uncachedIn += stepUsage.uncachedIn;
+              b.cacheRead += stepUsage.cacheRead;
+              b.cacheWrite += stepUsage.cacheWrite;
+              b.out += stepUsage.out;
+              b.costUsd += stepUsage.costUsd;
+            }
+            if (stepUsage.cacheRead > maxHistoricalCache) {
+              maxHistoricalCache = stepUsage.cacheRead;
+            }
           }
           if (lineMayContainContextWindow(line)) {
             const contextWindow = findContextWindow(entry);
@@ -315,6 +494,9 @@ async function getSessionState(transcriptPath, customCwd = null, options = {}) {
         } catch {
           // Skip invalid JSON lines
         }
+      }
+      if (accum.stepsWithUsage > 0) {
+        transcriptTotals = accum;
       }
     } catch {
       // File might not exist yet
@@ -466,6 +648,7 @@ async function getSessionState(transcriptPath, customCwd = null, options = {}) {
     sessionStartedAt,
   };
   if (usage) state.usage = usage;
+  if (transcriptTotals) state.transcriptTotals = transcriptTotals;
   if (imageExhausted) state.imageExhausted = imageExhausted;
   if (totalApiDurationMs > 0) state.totalApiDurationMs = totalApiDurationMs;
   return state;
@@ -566,4 +749,5 @@ module.exports = {
   getActiveAccountEmail,
   parseAgyInput,
   parseAgyQuota,
+  scanBrainTranscriptSteps,
 };

@@ -24,6 +24,7 @@ const DEFAULT_CONFIG = {
     showCost: false,
     showDailyCost: false,
     showWeeklyCost: false,
+    showQuotaBudget: true,
     showQuotaCapacity: true,
   },
   thresholds: {

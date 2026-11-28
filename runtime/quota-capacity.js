@@ -13,6 +13,7 @@ const {
   simplifyModelName,
   modelIncludesCacheInInput,
 } = require('./renderer/format.js');
+const { scanBrainTranscriptSteps } = require('./parser.js');
 
 const LEDGER_VERSION = 3;
 const MIN_DELTA_Q_5H = 0.02;
@@ -182,6 +183,28 @@ function getQuotaCapacityLedgerPath(rootDir = null) {
  */
 function extractSessionTokens(agyData, state = null, modelNameOrId = null) {
   const model = modelNameOrId ?? agyData?.model?.id ?? agyData?.model?.display_name ?? '';
+  if (state?.transcriptTotals && state.transcriptTotals.stepsWithUsage > 0) {
+    const activeBucket = resolveQuotaBucket(model || agyData?.model);
+    const bt = (activeBucket && state.transcriptTotals.byBucket?.[activeBucket]) || state.transcriptTotals;
+    const uncachedIn = Math.max(0, (Number(bt.uncachedIn) || 0) + (Number(bt.cacheWrite) || 0));
+    const cache = Math.max(0, Number(bt.cacheRead) || 0);
+    const out = Math.max(0, Number(bt.out) || 0);
+    const totalIn = uncachedIn + cache;
+    const costUsd = typeof bt.costUsd === 'number' && Number.isFinite(bt.costUsd) && bt.costUsd >= 0
+      ? bt.costUsd
+      : null;
+    return {
+      totalIn,
+      out,
+      cache,
+      uncachedIn,
+      rawTotal: uncachedIn + cache + out,
+      includesCache: true,
+      fromTranscript: true,
+      costUsd,
+    };
+  }
+
   const usage = agyData?.context_window || {};
   const agyCurrent = usage.current_usage || {};
   const transcriptUsage = state?.usage || {};
@@ -700,6 +723,9 @@ function foldObservationIntoLedger(ledger, observation) {
     const obsTotalIn = Math.max(0, Number(tokens.totalIn) || 0);
     const obsOut = Math.max(0, Number(tokens.out) || 0);
     const obsCache = Math.max(0, Number(tokens.cache) || 0);
+    const obsCostUsd = typeof tokens.costUsd === 'number' && Number.isFinite(tokens.costUsd) && tokens.costUsd >= 0
+      ? tokens.costUsd
+      : null;
 
     if (!prevSess) {
       const cumTotalIn = obsTotalIn;
@@ -712,6 +738,7 @@ function foldObservationIntoLedger(ledger, observation) {
         cache: cumCache,
         modelKey,
         ts: now,
+        ...(tokens.fromTranscript ? { fromTranscript: true, costUsd: obsCostUsd ?? 0 } : {}),
       };
       changed = true;
 
@@ -723,7 +750,9 @@ function foldObservationIntoLedger(ledger, observation) {
       const dRawTotal = dUncachedIn + dCache + dOut;
 
       if (bucketKey && dRawTotal > 0 && isObject(account.buckets[bucketKey]?.windows)) {
-        const dUnits = computeWeightedUnits({ uncachedIn: dUncachedIn, out: dOut, cache: dCache }, modelNameOrId);
+        const dUnits = obsCostUsd !== null
+          ? obsCostUsd
+          : computeWeightedUnits({ uncachedIn: dUncachedIn, out: dOut, cache: dCache }, modelNameOrId);
         for (const winType of ['fiveHour', 'weekly']) {
           const win = account.buckets[bucketKey].windows[winType];
           if (!win) continue;
@@ -746,34 +775,70 @@ function foldObservationIntoLedger(ledger, observation) {
         ? Math.min(cumTotalIn, Math.max(prevSess.cache || 0, obsCache))
         : Math.max(prevSess.cache || 0, obsCache);
 
-      const dRawIn = Math.max(0, cumTotalIn - (prevSess.totalIn || 0));
-      const dCache = includesCache
-        ? Math.min(dRawIn, Math.max(0, cumCache - (prevSess.cache || 0)))
-        : Math.max(0, cumCache - (prevSess.cache || 0));
-      const dUncachedIn = includesCache ? Math.max(0, dRawIn - dCache) : dRawIn;
-      const dOut = Math.max(0, cumOut - (prevSess.out || 0));
-      const dRawTotal = dUncachedIn + dCache + dOut;
+      // Upgrading an active session from a non-zero single-turn context_window watermark
+      // to cumulative transcriptTotals: record the current watermark without dumping
+      // historical turns into the current quota tick.
+      const hadNonZeroLegacy = !prevSess.fromTranscript && (
+        (prevSess.totalIn || 0) > 0 ||
+        (prevSess.out || 0) > 0 ||
+        (prevSess.cache || 0) > 0
+      );
 
-      if (dRawTotal > 0 || prevSess.modelKey !== modelKey) {
+      if (tokens.fromTranscript && hadNonZeroLegacy) {
         prevSess.totalIn = cumTotalIn;
         prevSess.out = cumOut;
         prevSess.cache = cumCache;
         prevSess.modelKey = modelKey;
+        prevSess.fromTranscript = true;
+        prevSess.costUsd = obsCostUsd ?? 0;
+        prevSess.ts = now;
         changed = true;
-      }
-      prevSess.ts = now;
+      } else {
+        const dRawIn = Math.max(0, cumTotalIn - (prevSess.totalIn || 0));
+        const dCache = includesCache
+          ? Math.min(dRawIn, Math.max(0, cumCache - (prevSess.cache || 0)))
+          : Math.max(0, cumCache - (prevSess.cache || 0));
+        const dUncachedIn = includesCache ? Math.max(0, dRawIn - dCache) : dRawIn;
+        const dOut = Math.max(0, cumOut - (prevSess.out || 0));
+        const dRawTotal = dUncachedIn + dCache + dOut;
 
-      if (bucketKey && dRawTotal > 0 && isObject(account.buckets[bucketKey]?.windows)) {
-        const dUnits = computeWeightedUnits({ uncachedIn: dUncachedIn, out: dOut, cache: dCache }, modelNameOrId);
-        for (const winType of ['fiveHour', 'weekly']) {
-          const win = account.buckets[bucketKey].windows[winType];
-          if (!win) continue;
-          if (dUnits > 0) {
-            win.liveUnits += dUnits;
-            win.pendingRawTokens = (win.pendingRawTokens || 0) + dRawTotal;
-            if (!isObject(win.pendingByModel)) win.pendingByModel = {};
-            addModelCounts(win.pendingByModel, modelKey, dUncachedIn, dOut, dCache);
+        let dUnitsOverride = null;
+        if (tokens.fromTranscript && obsCostUsd !== null) {
+          const prevCost = typeof prevSess.costUsd === 'number' && Number.isFinite(prevSess.costUsd)
+            ? prevSess.costUsd
+            : 0;
+          dUnitsOverride = Math.max(0, obsCostUsd - prevCost);
+          if (!prevSess.fromTranscript || obsCostUsd > (prevSess.costUsd || 0)) {
+            prevSess.fromTranscript = true;
+            prevSess.costUsd = Math.max(prevSess.costUsd || 0, obsCostUsd);
             changed = true;
+          }
+        }
+
+        if (dRawTotal > 0 || prevSess.modelKey !== modelKey) {
+          prevSess.totalIn = cumTotalIn;
+          prevSess.out = cumOut;
+          prevSess.cache = cumCache;
+          prevSess.modelKey = modelKey;
+          changed = true;
+        }
+        prevSess.ts = now;
+
+        const effectiveDUnits = dUnitsOverride !== null
+          ? dUnitsOverride
+          : computeWeightedUnits({ uncachedIn: dUncachedIn, out: dOut, cache: dCache }, modelNameOrId);
+
+        if (bucketKey && (dRawTotal > 0 || effectiveDUnits > 0) && isObject(account.buckets[bucketKey]?.windows)) {
+          for (const winType of ['fiveHour', 'weekly']) {
+            const win = account.buckets[bucketKey].windows[winType];
+            if (!win) continue;
+            if (effectiveDUnits > 0) {
+              win.liveUnits += effectiveDUnits;
+              win.pendingRawTokens = (win.pendingRawTokens || 0) + dRawTotal;
+              if (!isObject(win.pendingByModel)) win.pendingByModel = {};
+              addModelCounts(win.pendingByModel, modelKey, dUncachedIn, dOut, dCache);
+              changed = true;
+            }
           }
         }
       }
@@ -841,6 +906,8 @@ function estimateWindowCapacity(win, priorCapUnits, activeModelKey, sessionToken
       isPrior: false,
       remainingTokens: null,
       totalTokens: null,
+      remainingUsd: null,
+      totalUsd: null,
       capacityUnits: null,
       observedDeltaQ: 0,
       minDeltaQ,
@@ -865,6 +932,8 @@ function estimateWindowCapacity(win, priorCapUnits, activeModelKey, sessionToken
         isPrior: false,
         remainingTokens: null,
         totalTokens: null,
+        remainingUsd: null,
+        totalUsd: null,
         capacityUnits: null,
         observedDeltaQ,
         minDeltaQ,
@@ -878,6 +947,8 @@ function estimateWindowCapacity(win, priorCapUnits, activeModelKey, sessionToken
       isPrior: false,
       remainingTokens: null,
       totalTokens: null,
+      remainingUsd: null,
+      totalUsd: null,
       capacityUnits: null,
       observedDeltaQ: 0,
       minDeltaQ,
@@ -906,6 +977,12 @@ function estimateWindowCapacity(win, priorCapUnits, activeModelKey, sessionToken
     isPrior = true;
   }
 
+  const unreconciledUnits = Math.max(0, (win.liveUnits || 0) - (win.lastTickUnits || 0));
+  const estTotalUsd = capacityUnits;
+  const estRemainingUsd = currRemaining <= 0
+    ? 0
+    : clamp(0, estTotalUsd, Math.max(0, capacityUnits * currRemaining - unreconciledUnits));
+
   const modelForPricing = options?.modelNameOrId || activeModelKey;
   const mix = resolveActiveTokenMix(win, activeModelKey, sessionTokens);
   const unitsPerTok = computeUnitsPerToken(mix, modelForPricing);
@@ -916,6 +993,8 @@ function estimateWindowCapacity(win, priorCapUnits, activeModelKey, sessionToken
       isPrior: false,
       remainingTokens: null,
       totalTokens: null,
+      remainingUsd: null,
+      totalUsd: null,
       capacityUnits: null,
       observedDeltaQ,
       minDeltaQ,
@@ -925,10 +1004,9 @@ function estimateWindowCapacity(win, priorCapUnits, activeModelKey, sessionToken
   }
 
   const estTotalTokens = capacityUnits / unitsPerTok;
-  const unreconciledUnits = Math.max(0, (win.liveUnits || 0) - (win.lastTickUnits || 0));
   const estRemainingTokens = currRemaining <= 0
     ? 0
-    : clamp(0, estTotalTokens, Math.max(0, capacityUnits * currRemaining - unreconciledUnits) / unitsPerTok);
+    : clamp(0, estTotalTokens, estRemainingUsd / unitsPerTok);
 
   return {
     status: 'ready',
@@ -936,6 +1014,8 @@ function estimateWindowCapacity(win, priorCapUnits, activeModelKey, sessionToken
     isPrior,
     remainingTokens: Math.round(estRemainingTokens),
     totalTokens: Math.round(estTotalTokens),
+    remainingUsd: Math.round(estRemainingUsd * 10000) / 10000,
+    totalUsd: Math.round(estTotalUsd * 10000) / 10000,
     capacityUnits,
     observedDeltaQ,
     minDeltaQ,
@@ -1078,6 +1158,19 @@ function migrateV2Ledger(raw) {
       for (const winType of ['fiveHour', 'weekly']) {
         const win = bucket.windows[winType];
         if (!isObject(win)) continue;
+        const minDeltaQ = resolveMinDeltaQ(winType, win);
+        if ((win.observedDeltaQ || 0) < minDeltaQ) {
+          // Clear uncalibrated partial single-turn skew so brain backfill or live v3 ticks start clean
+          win.byModel = {};
+          win.pendingByModel = {};
+          win.liveUnits = 0;
+          win.lastTickUnits = 0;
+          win.observedUnits = 0;
+          win.observedDeltaQ = 0;
+          win.observedRawTokens = 0;
+          win.pendingRawTokens = 0;
+          continue;
+        }
         const obsChanged = rekeyModelMapToV3(win.byModel);
         const pendChanged = rekeyModelMapToV3(win.pendingByModel);
         if (obsChanged || pendChanged || isObject(win.byModel)) {
@@ -1150,6 +1243,64 @@ function formatCapacityModelLabel(rawModelName) {
     .trim();
 }
 
+function maybeBackfillBucketPriorsFromBrain(bucketState, bucketKey, rootDir, options = {}) {
+  if (!isObject(bucketState) || !isObject(bucketState.windows) || !rootDir) return false;
+  if (!isObject(bucketState.prior)) bucketState.prior = {};
+
+  const targets = [];
+  for (const winType of ['fiveHour', 'weekly']) {
+    const win = bucketState.windows[winType];
+    if (!isObject(win) || win.backfillAttempted) continue;
+    const hasPrior = typeof bucketState.prior[winType] === 'number' && bucketState.prior[winType] > 0;
+    const minDeltaQ = resolveMinDeltaQ(winType, win, options);
+    const hasLive = (win.observedDeltaQ || 0) >= minDeltaQ && (win.observedRawTokens || 0) >= MIN_OBSERVED_TOKENS;
+    const usedFraction = Number.isFinite(win.lastRemaining) ? 1 - clamp(0, 1, win.lastRemaining) : 0;
+    if (!hasPrior && !hasLive && usedFraction >= 0.05 && Number.isFinite(win.openedAt)) {
+      targets.push({ winType, win, usedFraction });
+    }
+  }
+
+  if (targets.length === 0) return false;
+
+  let changed = false;
+  for (const t of targets) {
+    t.win.backfillAttempted = true;
+    changed = true;
+  }
+
+  const earliestOpen = Math.min(...targets.map(t => t.win.openedAt));
+  const scanned = scanBrainTranscriptSteps(rootDir, earliestOpen);
+  if (scanned.length === 0) return changed;
+
+  for (const { winType, win, usedFraction } of targets) {
+    let winCostUsd = 0;
+    let winRawTokens = 0;
+    const mixMap = {};
+    for (const conv of scanned) {
+      for (const st of conv.steps) {
+        if (st.bucket !== bucketKey) continue;
+        if (st.ts === null || st.ts < win.openedAt) continue;
+        winCostUsd += st.costUsd || 0;
+        const stepRaw = (st.uncachedIn || 0) + (st.cacheRead || 0) + (st.out || 0);
+        winRawTokens += stepRaw;
+        const mKey = resolveModelPricingKey(st.model || '');
+        addModelCounts(mixMap, mKey, st.uncachedIn || 0, st.out || 0, st.cacheRead || 0);
+      }
+    }
+
+    if (winRawTokens >= MIN_OBSERVED_TOKENS && winCostUsd > 0) {
+      const estCapUsd = winCostUsd / usedFraction;
+      if (Number.isFinite(estCapUsd) && estCapUsd > 0) {
+        bucketState.prior[winType] = estCapUsd;
+        win.byModel = mixMap;
+        changed = true;
+      }
+    }
+  }
+
+  return changed;
+}
+
 const defaultDeps = {
   rootDir: () => resolveAntigravityPath(''),
   now: () => Date.now(),
@@ -1215,12 +1366,16 @@ function getQuotaCapacityEstimates(agyData, state = null, quotaData = null, opti
     options,
   });
 
+  const account = folded.ledger.accounts[folded.accountKey];
+  const bucketState = account?.buckets?.[activeBucket];
+  if (bucketState && maybeBackfillBucketPriorsFromBrain(bucketState, activeBucket, rootDir, options)) {
+    folded.changed = true;
+  }
+
   if (folded.changed || !isThrottled(ledgerPath, now)) {
     writeLedger(ledgerPath, folded.ledger, now);
   }
 
-  const account = folded.ledger.accounts[folded.accountKey];
-  const bucketState = account?.buckets?.[activeBucket];
   if (!bucketState) return null;
 
   const sessionMixInput = {

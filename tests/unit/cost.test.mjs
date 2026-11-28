@@ -108,6 +108,10 @@ test('exports MODEL_PRICING, DEFAULT_PRICING, and getModelPricing including Gemi
   assert.deepEqual(hydrogen, bundledPricing.models['gemini-4-hydrogen']);
   assert.ok(hydrogen.input > DEFAULT_PRICING.input, 'Hydrogen must not fall back to DEFAULT_PRICING');
 
+  // Internal Antigravity orchestrator & worker IDs seen in transcript.jsonl
+  assert.deepEqual(getModelPricing('gemini-pro-orchestrator-neon'), bundledPricing.models['gemini-4-neon']);
+  assert.deepEqual(getModelPricing('gemini-flash-worker-agy'), bundledPricing.models['gemini-3.8-flash']);
+
   // Unreleased Gemini 4 codename safeguard: never drop to DEFAULT_PRICING ($0.075)
   const futureElement = getModelPricing('Gemini 4 Krypton (High)');
   assert.deepEqual(futureElement, bundledPricing.models['gemini-4-carbon']);
@@ -119,6 +123,24 @@ test('exports MODEL_PRICING, DEFAULT_PRICING, and getModelPricing including Gemi
   assert.equal(gpt4.input, 2.5);
 
   assert.deepEqual(getModelPricing('unknown-model-xyz'), DEFAULT_PRICING);
+});
+
+test('getSessionCostUsd prefers state.transcriptTotals.costUsd when native cost is absent', () => {
+  const agyData = {
+    model: { id: 'gemini-4-carbon-high' },
+    context_window: { total_input_tokens: 20_000, total_output_tokens: 5_000 },
+  };
+  const state = {
+    transcriptTotals: {
+      stepsWithUsage: 12,
+      uncachedIn: 500_000,
+      cacheRead: 8_000_000,
+      cacheWrite: 0,
+      out: 120_000,
+      costUsd: 3.0,
+    },
+  };
+  assert.equal(getSessionCostUsd(agyData, state), 3.0);
 });
 
 test('getSessionCostUsd respects allowRoutedCost and does not fall back to token cost when disallowed', () => {

@@ -160,4 +160,54 @@ describe('renderer / tokens & cache breakdown', () => {
     assert.match(output, /out: 15\.9k/);
     assert.match(output, /cache: 92\.3k/);
   });
+
+  test('renderHUD formatTokens formats billion-scale capacities cleanly with B suffix without 1000M spikes', () => {
+    const out1 = renderHUD(
+      { steps: 1, branch: 'main' },
+      { context_window: { total_input_tokens: 999_960_000, total_output_tokens: 0, used_percentage: 0 } },
+      { display: { useNerdFonts: false, unicode: true } }
+    );
+    assert.match(out1, /Tokens 1B /);
+
+    const out2 = renderHUD(
+      { steps: 1, branch: 'main' },
+      { context_window: { total_input_tokens: 2_440_000_000, total_output_tokens: 0, used_percentage: 0 } },
+      { display: { useNerdFonts: false, unicode: true } }
+    );
+    assert.match(out2, /Tokens 2\.4B /);
+  });
+
+  test('renderHUD prefers cumulative state.transcriptTotals for Line 2 Tokens while keeping context bar at current turn fill', () => {
+    const state = {
+      steps: 40,
+      branch: 'main',
+      transcriptTotals: {
+        stepsWithUsage: 40,
+        uncachedIn: 1_200_000,
+        cacheRead: 27_800_000,
+        cacheWrite: 0,
+        out: 186_000,
+        costUsd: 7.04,
+        lastTurn: {
+          input_tokens: 3_142,
+          cache_read_input_tokens: 221_435,
+          cache_creation_input_tokens: 0,
+          output_tokens: 765,
+        },
+      },
+    };
+    const agyData = {
+      context_window: {
+        total_input_tokens: 224_577,
+        total_output_tokens: 186_000,
+        used_percentage: 22,
+        context_window_size: 1_000_000,
+      },
+    };
+    const output = renderHUD(state, agyData, { display: { useNerdFonts: false, unicode: true, showTurnCacheHitRate: true } })
+      .replace(/\x1b\[[0-9;]*m/g, '');
+    assert.match(output, /Tokens 29\.2M \(in: 1\.2M, out: 186k, cache: 27\.8M\)/);
+    assert.match(output, /cache 98\.6% \(221\.4k\/224\.6k\)/);
+    assert.match(output, /224\.6k\/1M \[██░░░░░░░░\] 22%/);
+  });
 });

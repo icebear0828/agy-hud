@@ -989,4 +989,271 @@ describe('quota-capacity / multi-session, resumed-session, regression, multi-acc
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test('estimateWindowCapacity exposes model-invariant remainingUsd and totalUsd across Carbon -> Neon -> Hydrogen -> Flash switches', () => {
+    const dir = makeTmpDir();
+    try {
+      const t0 = 1_700_000_000_000;
+      const state = { accountKey: 'acct-usd', sessionStartedAt: t0 };
+
+      // Initialize at 100%
+      getQuotaCapacityEstimates(
+        { session_id: 's1', model: { id: 'gemini-4-carbon-high' }, context_window: { total_input_tokens: 0, total_output_tokens: 0 } },
+        state,
+        makeQuotaData(t0, { google5h: 1.0, googleWeek: 1.0 }),
+        {},
+        { rootDir: () => dir, now: () => t0 }
+      );
+
+      // Burn $10.00 on Carbon (e.g. 5M uncached input * $2/M = $10.00) over a 5% drop on 5h and 1.25% drop on weekly
+      const carbonRate = getModelPricing('gemini-4-carbon-high');
+      const expectedBurnUsd = 5 * carbonRate.input;
+      const expectedTotal5hUsd = expectedBurnUsd / 0.05;
+      const expectedRem5hUsd = expectedTotal5hUsd * 0.95;
+
+      const carbonEst = getQuotaCapacityEstimates(
+        {
+          session_id: 's1',
+          model: { id: 'gemini-4-carbon-high', display_name: 'Gemini 4 Carbon (High)' },
+          context_window: { total_input_tokens: 5_000_000, total_output_tokens: 0 },
+        },
+        state,
+        makeQuotaData(t0, { google5h: 0.95, googleWeek: 0.9875 }),
+        {},
+        { rootDir: () => dir, now: () => t0 + 5_000 }
+      );
+
+      assert.equal(carbonEst.fiveHour.totalUsd, expectedTotal5hUsd);
+      assert.equal(carbonEst.fiveHour.remainingUsd, expectedRem5hUsd);
+
+      // Switch across Neon, Hydrogen, and 3.8 Flash with wildly different cache mixes:
+      // totalUsd and remainingUsd MUST remain 100% identical!
+      for (const [id, name, cacheTokens] of [
+        ['gemini-4-neon-xhigh', 'Gemini 4 Neon (XHigh)', 900_000],
+        ['gemini-4-hydrogen-xhigh', 'Gemini 4 Hydrogen (XHigh)', 500_000],
+        ['gemini-3.8-flash-high', 'Gemini 3.8 Flash (High)', 0],
+      ]) {
+        const switchedEst = getQuotaCapacityEstimates(
+          {
+            session_id: `s-${id}`,
+            model: { id, display_name: name },
+            context_window: {
+              total_input_tokens: 1_000_000,
+              total_output_tokens: 50_000,
+              current_usage: { cache_read_input_tokens: cacheTokens },
+            },
+          },
+          { accountKey: 'acct-usd', sessionStartedAt: t0 - 3 * 3600_000 }, // started before window openedAt (t0 - 2h) so 0 initial credit
+          makeQuotaData(t0, { google5h: 0.95, googleWeek: 0.9875 }),
+          {},
+          { rootDir: () => dir, now: () => t0 + 10_000 }
+        );
+        assert.equal(switchedEst.fiveHour.totalUsd, expectedTotal5hUsd, `totalUsd must stay invariant on ${name}`);
+        assert.equal(switchedEst.fiveHour.remainingUsd, expectedRem5hUsd, `remainingUsd must stay invariant on ${name}`);
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('state.transcriptTotals tracks cumulative multi-turn and post-compaction tokens without freezing when context_window shrinks', () => {
+    const dir = makeTmpDir();
+    try {
+      const t0 = 1_700_000_000_000;
+      const carbonRate = getModelPricing('gemini-4-carbon-high');
+
+      // Initial sighting at 0
+      getQuotaCapacityEstimates(
+        { session_id: 's-compact', model: { id: 'gemini-4-carbon-high' }, context_window: { total_input_tokens: 0, total_output_tokens: 0 } },
+        { accountKey: 'acct-c', sessionStartedAt: t0 },
+        makeQuotaData(t0, { google5h: 1.0 }),
+        {},
+        { rootDir: () => dir, now: () => t0 }
+      );
+
+      // Before compaction: context_window is 450k, transcriptTotals has 200k uncached + 2M cache + 50k out
+      const cost1 = (200_000 * carbonRate.input + 2_000_000 * carbonRate.cacheRead + 50_000 * carbonRate.output) / 1e6;
+      getQuotaCapacityEstimates(
+        { session_id: 's-compact', model: { id: 'gemini-4-carbon-high' }, context_window: { total_input_tokens: 450_000, total_output_tokens: 50_000 } },
+        {
+          accountKey: 'acct-c',
+          sessionStartedAt: t0,
+          transcriptTotals: {
+            stepsWithUsage: 10,
+            uncachedIn: 200_000,
+            cacheRead: 2_000_000,
+            cacheWrite: 0,
+            out: 50_000,
+            costUsd: cost1,
+            byBucket: { google: { uncachedIn: 200_000, cacheRead: 2_000_000, cacheWrite: 0, out: 50_000, costUsd: cost1 } },
+          },
+        },
+        makeQuotaData(t0, { google5h: 0.97 }),
+        {},
+        { rootDir: () => dir, now: () => t0 + 5_000 }
+      );
+
+      // After /compact: context_window SHRINKS to 120k, while transcriptTotals advances to 400k uncached + 4M cache + 100k out!
+      const cost2 = (400_000 * carbonRate.input + 4_000_000 * carbonRate.cacheRead + 100_000 * carbonRate.output) / 1e6;
+      const est = getQuotaCapacityEstimates(
+        { session_id: 's-compact', model: { id: 'gemini-4-carbon-high' }, context_window: { total_input_tokens: 120_000, total_output_tokens: 100_000 } },
+        {
+          accountKey: 'acct-c',
+          sessionStartedAt: t0,
+          transcriptTotals: {
+            stepsWithUsage: 20,
+            uncachedIn: 400_000,
+            cacheRead: 4_000_000,
+            cacheWrite: 0,
+            out: 100_000,
+            costUsd: cost2,
+            byBucket: { google: { uncachedIn: 400_000, cacheRead: 4_000_000, cacheWrite: 0, out: 100_000, costUsd: cost2 } },
+          },
+        },
+        makeQuotaData(t0, { google5h: 0.94 }),
+        {},
+        { rootDir: () => dir, now: () => t0 + 10_000 }
+      );
+
+      // Total observed cost2 over 0.06 drop -> totalUsd === cost2 / 0.06
+      assert.equal(est.fiveHour.status, 'ready');
+      assert.equal(est.fiveHour.totalUsd.toFixed(2), (cost2 / 0.06).toFixed(2));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('cold-start backfill seeds bucket.prior once from brain transcripts when >= 5% of window is consumed', () => {
+    const dir = makeTmpDir();
+    try {
+      const t0 = 1_700_000_000_000;
+      const carbonRate = getModelPricing('gemini-4-carbon-high');
+      const convDir = path.join(dir, 'brain', 'conv-seed', '.system_generated', 'logs');
+      fs.mkdirSync(convDir, { recursive: true });
+      fs.writeFileSync(path.join(convDir, 'transcript.jsonl'), [
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: new Date(t0 - 3600_000).toISOString(),
+          model: 'gemini-4-carbon-high',
+          input_tokens: 5_000_000,
+          cache_read_tokens: 50_000_000,
+          output_tokens: 500_000,
+        }),
+        '',
+      ].join('\n'));
+
+      const est = getQuotaCapacityEstimates(
+        {
+          session_id: 's-cold',
+          model: { id: 'gemini-4-carbon-high', display_name: 'Gemini 4 Carbon (High)' },
+          context_window: { total_input_tokens: 0, total_output_tokens: 0 },
+        },
+        { accountKey: 'acct-seed', sessionStartedAt: t0 },
+        makeQuotaData(t0, { google5h: 0.90, googleWeek: 0.50 }),
+        {},
+        { rootDir: () => dir, now: () => t0 }
+      );
+
+      const expectedBurn = (5_000_000 * carbonRate.input + 50_000_000 * carbonRate.cacheRead + 500_000 * carbonRate.output) / 1e6;
+      assert.equal(est.fiveHour.status, 'ready');
+      assert.equal(est.fiveHour.isPrior, true);
+      assert.equal(est.fiveHour.totalUsd.toFixed(2), (expectedBurn / 0.10).toFixed(2));
+      assert.equal(est.weekly.status, 'ready');
+      assert.equal(est.weekly.isPrior, true);
+      assert.equal(est.weekly.totalUsd.toFixed(2), (expectedBurn / 0.50).toFixed(2));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('upgrading a non-zero pre-transcript session watermark does not dump historical session cost into current tick', () => {
+    const dir = makeTmpDir();
+    try {
+      const t0 = 1_700_000_000_000;
+      const carbonRate = getModelPricing('gemini-4-carbon-high');
+
+      // Simulate pre-existing session recorded without transcriptTotals (legacy context_window watermark)
+      getQuotaCapacityEstimates(
+        {
+          session_id: 's-legacy-active',
+          model: { id: 'gemini-4-carbon-high' },
+          context_window: { total_input_tokens: 0, total_output_tokens: 0 },
+        },
+        { accountKey: 'acct-up', sessionStartedAt: t0 },
+        makeQuotaData(t0, { google5h: 1.0 }),
+        {},
+        { rootDir: () => dir, now: () => t0 }
+      );
+      getQuotaCapacityEstimates(
+        {
+          session_id: 's-legacy-active',
+          model: { id: 'gemini-4-carbon-high' },
+          context_window: { total_input_tokens: 200_000, total_output_tokens: 50_000, current_usage: { cache_read_input_tokens: 180_000 } },
+        },
+        { accountKey: 'acct-up', sessionStartedAt: t0 },
+        makeQuotaData(t0, { google5h: 0.97 }),
+        {},
+        { rootDir: () => dir, now: () => t0 + 5_000 }
+      );
+
+      // First render AFTER upgrade has full 100-turn historical transcriptTotals ($8.00) on a tiny 0.01 quota drop:
+      // Must watermark at $8.00 without crediting historical $7.44 into this 0.01 tick!
+      getQuotaCapacityEstimates(
+        {
+          session_id: 's-legacy-active',
+          model: { id: 'gemini-4-carbon-high' },
+          context_window: { total_input_tokens: 205_000, total_output_tokens: 52_000 },
+        },
+        {
+          accountKey: 'acct-up',
+          sessionStartedAt: t0,
+          transcriptTotals: {
+            stepsWithUsage: 100,
+            uncachedIn: 1_000_000,
+            cacheRead: 30_000_000,
+            cacheWrite: 0,
+            out: 300_000,
+            costUsd: 8.0,
+            byBucket: { google: { uncachedIn: 1_000_000, cacheRead: 30_000_000, cacheWrite: 0, out: 300_000, costUsd: 8.0 } },
+          },
+        },
+        makeQuotaData(t0, { google5h: 0.96 }),
+        {},
+        { rootDir: () => dir, now: () => t0 + 10_000 }
+      );
+
+      // Next real turn adds +$1.00 over 0.02 drop
+      const est = getQuotaCapacityEstimates(
+        {
+          session_id: 's-legacy-active',
+          model: { id: 'gemini-4-carbon-high' },
+          context_window: { total_input_tokens: 210_000, total_output_tokens: 60_000 },
+        },
+        {
+          accountKey: 'acct-up',
+          sessionStartedAt: t0,
+          transcriptTotals: {
+            stepsWithUsage: 101,
+            uncachedIn: 1_500_000,
+            cacheRead: 30_000_000,
+            cacheWrite: 0,
+            out: 300_000,
+            costUsd: 9.0,
+            byBucket: { google: { uncachedIn: 1_500_000, cacheRead: 30_000_000, cacheWrite: 0, out: 300_000, costUsd: 9.0 } },
+          },
+        },
+        makeQuotaData(t0, { google5h: 0.94 }),
+        {},
+        { rootDir: () => dir, now: () => t0 + 15_000 }
+      );
+
+      const initialTurnUsd = (20_000 * carbonRate.input + 180_000 * carbonRate.cacheRead + 50_000 * carbonRate.output) / 1e6;
+      // Observed: initialTurnUsd over 0.03 + $1.00 over 0.02 = (initialTurnUsd + 1.0) / 0.05 (~$31/5h, NOT $200+ spike!)
+      assert.equal(est.fiveHour.totalUsd.toFixed(2), ((initialTurnUsd + 1.0) / 0.05).toFixed(2));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

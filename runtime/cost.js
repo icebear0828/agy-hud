@@ -141,28 +141,36 @@ function resolveGeminiPricingMatch(modelNameOrId) {
     break;
   }
 
-  // Safe family-level fallback for brand-new unreleased Gemini versions before upstream adds them:
-  // never let an unreleased `Gemini 4 <NewElement>` fall to the $0.075 floor price.
+  // Element codename inside composite internal IDs (e.g. "gemini-pro-orchestrator-neon")
+  const innerElem = /\b(argon|carbon|neon|hydrogen)\b/i.exec(cur);
+  if (innerElem) {
+    const elemHit = tryKey(`gemini-4-${innerElem[1].toLowerCase()}`);
+    if (elemHit) return elemHit;
+  }
+
+  // Safe family-level fallback for brand-new unreleased Gemini versions and internal worker IDs
+  // (e.g. "Gemini 4 Krypton", "gemini-flash-worker-agy") before upstream adds them:
+  // never let an unreleased Gemini 4 codename fall to the $0.075 floor price.
   if (/^gemini-4(?:-|$)/.test(cur)) {
     if (/flash-lite|lite/.test(cur)) {
-      return tryKey('gemini-3.5-flash-lite');
+      return tryKey('gemini-3.5-flash-lite') || tryKey('gemini-flash-lite-latest');
     }
     if (/flash/.test(cur)) {
-      return tryKey('gemini-3.8-flash');
+      return tryKey('gemini-3.8-flash') || tryKey('gemini-flash-latest');
     }
     const carbonFallback = tryKey('gemini-4-carbon');
     if (carbonFallback) {
       return { key: cur, pricing: carbonFallback.pricing };
     }
   }
-  if (/^gemini-3(?:\.\d+)?-flash-lite/.test(cur)) {
-    return tryKey('gemini-3.5-flash-lite');
+  if (/^gemini-(?:\d+(?:\.\d+)?-)?flash-lite/.test(cur)) {
+    return tryKey('gemini-3.5-flash-lite') || tryKey('gemini-flash-lite-latest');
   }
-  if (/^gemini-3(?:\.\d+)?-flash/.test(cur)) {
-    return tryKey('gemini-3.8-flash');
+  if (/^gemini-(?:\d+(?:\.\d+)?-)?flash/.test(cur)) {
+    return tryKey('gemini-3.8-flash') || tryKey('gemini-flash-latest');
   }
-  if (/^gemini-3(?:\.\d+)?-pro/.test(cur)) {
-    return tryKey('gemini-3.1-pro');
+  if (/^gemini-(?:\d+(?:\.\d+)?-)?pro/.test(cur)) {
+    return tryKey('gemini-3.1-pro') || tryKey('gemini-pro-latest');
   }
 
   return null;
@@ -452,6 +460,16 @@ function getSessionCostUsd(agyData, state = null, options = {}) {
   const native = getNativeCostUsd(agyData, options);
   if (native !== null) {
     return native;
+  }
+
+  if (
+    state?.transcriptTotals &&
+    typeof state.transcriptTotals.costUsd === 'number' &&
+    Number.isFinite(state.transcriptTotals.costUsd) &&
+    state.transcriptTotals.costUsd >= 0 &&
+    state.transcriptTotals.stepsWithUsage > 0
+  ) {
+    return state.transcriptTotals.costUsd;
   }
 
   const modelName = agyData?.model?.display_name || modelId;

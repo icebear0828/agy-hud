@@ -17,33 +17,34 @@
 agy-hud supports three quota display modes: **Table Mode** (default), **Compact Mode** (inline quota + provider-grouped mini bars), and **Models Mode** (per-model 2-column grid).
 
 ### Table Mode (Default)
-2x2 provider quota overview (`Google 5h/week` & `Claude 5h/week`, plus dedicated `Argon` row when present), paired with live **5h & weekly token capacity estimates (`≈ Est`)** calibrated from your actual burn rate and scaled automatically when you switch models.
+2x2 provider quota overview (`Google 5h/week` & `Claude 5h/week`, plus dedicated `Argon` row when present), paired with **model-invariant available USD quota budget (`≈ Budget`)** and **active-model 5h & weekly token capacity (`≈ Est`)** calibrated from your actual burn rate and upstream Gemini pricing.
 
 ```
-icebear2451@gmail.com │ agy-hud │ ⎇ main │ Gemini 4 Carbon(H) │ Google AI Ultra │ Today $1.43 | Week $3.17
-⚿ Tokens 172.3k (in: 2.8k, out: 35.3k, cache: 134.3k) │ cache 98.0% (134.3k/137.1k) │ ⛁ 137.1k/1M [█░░░░░░░░░] 14%
+icebear2451@gmail.com │ agy-hud │ ⎇ main │ Gemini 4 Carbon(H) │ Google AI Ultra │ Today $123.23 | Week $378.34
+⚿ Tokens 29.2M (in: 1.2M, out: 186k, cache: 27.8M) │ cache 98.6% (221.4k/224.6k) │ ⛁ 224.6k/1M [██░░░░░░░░] 22%
 1 MEMORY.md │ 1 hooks
   ───────────────────────────────────────────────────────────────────
-  Google 5h   [█████░]  90% ~2h35m │ Claude 5h   [██████] 100% ~4h59m
-  Google week [███░░░]  52% ~4d9h  │ Claude week [██████] 100% ~4d0h
-  ≈ Est (Gemini 4 Carbon): 5h ~15.5M/17.2M tok │ week ~51M/97.5M tok
+  Google 5h   [█████░]  83% ~2h4m  │ Claude 5h   [██████] 100% ~4h59m
+  Google week [███░░░]  49% ~4d9h  │ Claude week [██████] 100% ~4d0h
+  ≈ Budget (Google): 5h ~$163.01/$196.49 │ week ~$362.25/$732.44
+  ≈ Est (Gemini 4 Carbon): 5h ~544M/655M tok │ week ~1.2B/2.4B tok
 ```
 
 ### Compact Mode
-Space-efficient layout that embeds the active model's critical quota window and estimated remaining/total token capacity directly on line 2, with deduplicated provider mini bars below.
+Space-efficient layout that embeds the active model's critical quota window, available USD budget, and estimated remaining/total token capacity directly on line 2, with deduplicated provider mini bars below.
 
 ```
 icebear2451@gmail.com │ agy-hud │ ⎇ main │ Gemini 4 Carbon(H) │ Google AI Ultra
-⚿ Tokens 172.3k │ ⛁ 137.1k/1M [█░░░░░░░░░] 14% │ Quota: 52% ~4d9h (~51M/97.5M)
+⚿ Tokens 29.2M │ ⛁ 224.6k/1M [██░░░░░░░░] 22% │ Quota: 49% ~4d9h (~$362.25/$732.44 · ~1.2B/2.4B)
 1 MEMORY.md │ 1 hooks
-Anthropic: Opus███ Sonnet███ │ OpenAI: GPT███ │ Google: Flash██░
+Anthropic: Opus███ Sonnet███ │ OpenAI: GPT███ │ Google: Carbon██░
 ```
 
 ### Layout breakdown
-- **Line 1** (identity & spend): Active account email/username, current directory, Git branch, abbreviated active model (`Gemini 4 Carbon(H)`, `Sonnet 5.5(H)`, etc.), subscription tier, optional incremental API-equivalent spend (`Cost` / `Today` / `Week`), and output speed.
-- **Line 2** (resources): Session token breakdown (`in`, `out`, `cache` — hidden when zero), optional per-turn cache hit rate badge, context window progress bar, and (in Compact Mode) active model binding quota + token capacity estimate.
+- **Line 1** (identity & spend): Active account email/username, current directory, Git branch, abbreviated active model (`Gemini 4 Carbon(H)`, `Gemini 4 Neon(XH)`, `Sonnet 5.5(H)`, etc.), subscription tier, optional cumulative API-equivalent spend (`Cost` / `Today` / `Week`), and output speed.
+- **Line 2** (resources): Cumulative session token breakdown (`in`, `out`, `cache` — hidden when zero), optional per-turn cache hit rate badge, current context window progress bar, and (in Compact Mode) active model binding quota + USD budget & token capacity estimate.
 - **Line 3** (metadata): Project memory file (`AGENTS.md` / `GEMINI.md` / `CLAUDE.md` / `MEMORY.md`), rules, MCPs, hooks — **only non-zero items shown**; omitted when all are zero.
-- **Quota & capacity rows**: Authoritative 5-hour and weekly quota percentages with reset countdowns (`~2h35m`, `~4d9h`), followed by `≈ Est` remaining/total token capacity for the active model (`*` indicates prior-cycle estimate before ≥2% live drop).
+- **Quota, budget & capacity rows**: Authoritative 5-hour and weekly quota percentages with reset countdowns (`~2h4m`, `~4d9h`), followed by `≈ Budget` available/total USD quota budget for the active provider pool (invariant across model switches & cache ratios) and `≈ Est` remaining/total token capacity for the active model (`*` indicates prior-cycle or cold-start backfilled estimate before ≥2% live drop).
 
 ---
 
@@ -211,6 +212,7 @@ Run `node ~/.gemini/antigravity-cli/agy-hud-runtime/runtime/bin/agy-hud.js --con
     "showCurrentDir": true,
     "showUsername": true,
     "username": "",
+    "showQuotaBudget": true,
     "showQuotaCapacity": true,
     "showTurnCacheHitRate": false,
     "showImageQuota": false,
@@ -240,6 +242,7 @@ Run `node ~/.gemini/antigravity-cli/agy-hud-runtime/runtime/bin/agy-hud.js --con
   - `showCurrentDir`: Whether to display the base name of the current working directory.
   - `showUsername`: Whether to display the active account email/username on line 1.
   - `username`: Custom label overriding the resolved active account email/username.
+  - `showQuotaBudget`: Whether to display 5h & weekly available/total USD quota budget (`≈ Budget`, default `true`), invariant across model switches.
   - `showQuotaCapacity`: Whether to display 5h & weekly token capacity estimates (`≈ Est`, default `true`).
   - `showTurnCacheHitRate`: Whether to display the per-turn prompt cache hit rate badge on line 2.
   - `showImageQuota`: Whether to display the image generation model quota bar on line 2.

@@ -123,10 +123,17 @@ function calculateTurnCacheMetrics(usage) {
  * spike values like "1000k" (regression covered by a unit test).
  */
 function formatTokens(n) {
+  if (n >= 999950000) {
+    const val = n / 1000000000;
+    let str = val.toFixed(1);
+    if (str.endsWith('.0')) str = str.slice(0, -2);
+    return str + 'B';
+  }
   if (n >= 999950) {
     const val = n / 1000000;
     let str = val.toFixed(1);
     if (str.endsWith('.0')) str = str.slice(0, -2);
+    if (str === '1000') return '1B';
     return str + 'M';
   }
   if (n >= 999.5) {

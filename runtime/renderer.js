@@ -67,6 +67,7 @@ function renderHUD(state, agyData, config, quotaData, tierName, updateInfo) {
   const showTurnCacheHitRate = display.showTurnCacheHitRate === true;
   const showImageQuota = display.showImageQuota === true;
   const showQuotaCapacity = display.showQuotaCapacity !== false;
+  const showQuotaBudget = display.showQuotaBudget !== false;
   const showCost = display.showCost === true;
   const showDailyCost = display.showDailyCost === true;
   const showWeeklyCost = display.showWeeklyCost === true;
@@ -304,28 +305,40 @@ function renderHUD(state, agyData, config, quotaData, tierName, updateInfo) {
     usage,
     transcriptCurrentUsage,
     transcriptUsage,
+    state?.transcriptTotals?.lastTurn,
   ];
   const turnUsage = turnUsageCandidates.find(hasCompleteTurnCacheUsage);
   const turnCacheMetrics = turnUsage
     ? calculateTurnCacheMetrics(turnUsage, rawModelName)
     : turnUsageCandidates.some(hasCacheTelemetry) ? { available: false } : null;
 
-  // Apply cache smoothing adaption to absorb CLI truncation/fluctuation bugs
+  // Apply cache smoothing adaption to absorb CLI truncation/fluctuation bugs,
+  // or prefer authoritative cumulative session totals from transcript.jsonl when present.
   let displayCache = cacheTotal;
   let displayIn = inTokens;
+  let displayOut = outTokens;
   let isCacheSmoothApplied = false;
 
-  const maxHistCache = state.maxHistoricalCache || 0;
-  if (cacheTotal === 0 && maxHistCache > 10000 && inTokens >= maxHistCache * 0.9) {
-    displayCache = maxHistCache;
-    displayIn = Math.max(0, inTokens - maxHistCache);
-    isCacheSmoothApplied = true;
+  if (state?.transcriptTotals && state.transcriptTotals.stepsWithUsage > 0) {
+    displayIn = Math.max(0, Number(state.transcriptTotals.uncachedIn) || 0);
+    displayCache = Math.max(
+      0,
+      (Number(state.transcriptTotals.cacheRead) || 0) + (Number(state.transcriptTotals.cacheWrite) || 0)
+    );
+    displayOut = Math.max(outTokens, Number(state.transcriptTotals.out) || 0);
+  } else {
+    const maxHistCache = state.maxHistoricalCache || 0;
+    if (cacheTotal === 0 && maxHistCache > 10000 && inTokens >= maxHistCache * 0.9) {
+      displayCache = maxHistCache;
+      displayIn = Math.max(0, inTokens - maxHistCache);
+      isCacheSmoothApplied = true;
+    }
   }
 
-  const tokenTotal = displayIn + outTokens + displayCache;
+  const tokenTotal = displayIn + displayOut + displayCache;
 
   // Compact token format: Tokens 150k (in: 127k, out: 23k, cache: Xk)
-  const detailParts = [`in: ${formatTokens(displayIn)}`, `out: ${formatTokens(outTokens)}`];
+  const detailParts = [`in: ${formatTokens(displayIn)}`, `out: ${formatTokens(displayOut)}`];
   if (displayCache > 0) {
     const cacheLabel = isCacheSmoothApplied ? `${formatTokens(displayCache)}*` : formatTokens(displayCache);
     detailParts.push(`cache: ${cacheLabel}`);
@@ -339,8 +352,8 @@ function renderHUD(state, agyData, config, quotaData, tierName, updateInfo) {
   const ctxPctStr = `${Math.round(ctxPercent)}%`;
   const ctxStr = `${cyan}${ctxIcon}${formatTokens(totalInput)}/${formatTokens(usage.context_window_size || 0)}${reset} ${ctxBar} ${cyan}${ctxPctStr}${reset}`;
 
-  // Quota capacity estimate (5h & weekly)
-  const quotaCapacity = !showQuotaCapacity
+  // Quota capacity & USD budget estimate (5h & weekly)
+  const quotaCapacity = (!showQuotaCapacity && !showQuotaBudget)
     ? null
     : (state?.quotaCapacity !== undefined
       ? state.quotaCapacity
@@ -460,11 +473,25 @@ function renderHUD(state, agyData, config, quotaData, tierName, updateInfo) {
             ? quotaCapacity.fiveHour
             : (quotaCapacity.weekly?.status === 'ready' ? quotaCapacity.weekly : null)));
       if (targetWin) {
-        const remPart = (targetWin.exhausted || targetWin.remainingTokens === 0)
-          ? `${red}0${gray}`
-          : `~${formatTokens(targetWin.remainingTokens || 0)}`;
         const star = targetWin.isPrior ? '*' : '';
-        compactEstSuffix = ` ${gray}(${remPart}/${formatTokens(targetWin.totalTokens || 0)}${star})${reset}`;
+        const compactParts = [];
+        if (showQuotaBudget && typeof targetWin.totalUsd === 'number' && Number.isFinite(targetWin.totalUsd)) {
+          const remUsdPart = (targetWin.exhausted || targetWin.remainingUsd === 0)
+            ? `${red}$0${gray}`
+            : `~${formatUsd(targetWin.remainingUsd)}`;
+          const budgetStar = !showQuotaCapacity ? star : '';
+          compactParts.push(`${remUsdPart}/${formatUsd(targetWin.totalUsd)}${budgetStar}`);
+        }
+        if (showQuotaCapacity && typeof targetWin.totalTokens === 'number' && Number.isFinite(targetWin.totalTokens)) {
+          const remTokPart = (targetWin.exhausted || targetWin.remainingTokens === 0)
+            ? `${red}0${gray}`
+            : `~${formatTokens(targetWin.remainingTokens || 0)}`;
+          compactParts.push(`${remTokPart}/${formatTokens(targetWin.totalTokens || 0)}${star}`);
+        }
+        if (compactParts.length > 0) {
+          const sep = unicode ? ' · ' : ', ';
+          compactEstSuffix = ` ${gray}(${compactParts.join(sep)})${reset}`;
+        }
       }
     }
     line2Parts.push(`${pctColor}${text.quotaLabel}: ${pct}%${reset}${timeStr}${compactEstSuffix}`);
@@ -535,6 +562,7 @@ function renderHUD(state, agyData, config, quotaData, tierName, updateInfo) {
     renderQuotaColumn,
     renderProviderQuotaTable,
     renderCompactQuotaLine,
+    renderQuotaBudgetLine,
     renderQuotaCapacityLine,
   } = createQuotaRenderers({
     colors: { cyan, reset, gray, red, yellow, green, dim },
@@ -572,12 +600,24 @@ function renderHUD(state, agyData, config, quotaData, tierName, updateInfo) {
       }
       const dividerLine = `  ${gray}${glyph.hbar.repeat(columnWidth * 2 + 3)}${reset}`;
       quotaLines = `\n${dividerLine}\n` + rows.join('\n') + `\n${dividerLine}`;
-      const capLine = renderQuotaCapacityLine(quotaCapacity);
-      if (capLine) quotaLines += `\n${capLine}`;
+      if (showQuotaBudget) {
+        const budgetLine = renderQuotaBudgetLine(quotaCapacity, { allowCalibrating: !showQuotaCapacity });
+        if (budgetLine) quotaLines += `\n${budgetLine}`;
+      }
+      if (showQuotaCapacity) {
+        const capLine = renderQuotaCapacityLine(quotaCapacity);
+        if (capLine) quotaLines += `\n${capLine}`;
+      }
     } else {
       quotaLines = `\n${renderProviderQuotaTable(quotaData, now)}`;
-      const capLine = renderQuotaCapacityLine(quotaCapacity);
-      if (capLine) quotaLines += `\n${capLine}`;
+      if (showQuotaBudget) {
+        const budgetLine = renderQuotaBudgetLine(quotaCapacity, { allowCalibrating: !showQuotaCapacity });
+        if (budgetLine) quotaLines += `\n${budgetLine}`;
+      }
+      if (showQuotaCapacity) {
+        const capLine = renderQuotaCapacityLine(quotaCapacity);
+        if (capLine) quotaLines += `\n${capLine}`;
+      }
     }
   } else if (quotaData && quotaData.unavailableReason) {
     const dividerLine = `  ${gray}${glyph.hbar.repeat(columnWidth * 2 + 3)}${reset}`;

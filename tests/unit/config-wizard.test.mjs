@@ -107,6 +107,14 @@ describe('config-wizard / state & menu reducer', () => {
     autoLangItem.toggle();
     assert.equal(wsAuto.config.language, 'en');
 
+    const budgetItem = items.find(i => i.key === 'showQuotaBudget');
+    assert.equal(budgetItem.getValue(), 'Enabled');
+    budgetItem.toggle();
+    assert.equal(ws.config.display.showQuotaBudget, false);
+    assert.equal(budgetItem.getValue(), 'Disabled');
+    budgetItem.toggle();
+    assert.equal(ws.config.display.showQuotaBudget, true);
+
     const capItem = items.find(i => i.key === 'showQuotaCapacity');
     assert.equal(capItem.getValue(), 'Enabled');
     capItem.toggle();
@@ -175,13 +183,16 @@ describe('config-wizard / state & menu reducer', () => {
     assert.match(screenAscii, /1\. Configuration Scope/);
     assert.match(screenAscii, /my-project/);
     assert.match(screenAscii, /dev@example\.com/);
+    assert.match(screenAscii, /~ Budget \(Google\): 5h ~\$140\.00\/\$200\.00 \| week ~\$680\.00\/\$800\.00/);
     assert.match(screenAscii, /~ Est \(Gemini 3\.5 Flash\): 5h ~420k\/600k tok \| week ~3\.4M\/4M tok/);
     assert.match(screenAscii, /Image Quota:/);
     assert.doesNotMatch(screenAscii, /[─▸↑↓]/);
 
-    // Toggling showQuotaCapacity off removes the capacity line from live preview
+    // Toggling showQuotaCapacity & showQuotaBudget off removes both lines from live preview
     ws.config.display.showQuotaCapacity = false;
+    ws.config.display.showQuotaBudget = false;
     const screenNoCap = renderWizardScreen(ws, items).replace(ANSI_RE, '');
     assert.doesNotMatch(screenNoCap, /~ Est \(/);
+    assert.doesNotMatch(screenNoCap, /~ Budget \(/);
   });
 });

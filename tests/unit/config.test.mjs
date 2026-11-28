@@ -55,15 +55,16 @@ function withCwd(cwd, fn) {
   }
 }
 
-test('DEFAULT_CONFIG uses theme object and includes showQuotaCapacity', () => {
+test('DEFAULT_CONFIG uses theme object and includes showQuotaCapacity and showQuotaBudget', () => {
   assert.equal(typeof DEFAULT_CONFIG.theme, 'object');
   assert.notEqual(DEFAULT_CONFIG.theme, null);
   assert.equal(DEFAULT_CONFIG.theme.primary, 'green');
   assert.equal(DEFAULT_CONFIG.display.showQuotaCapacity, true);
+  assert.equal(DEFAULT_CONFIG.display.showQuotaBudget, true);
   assert.equal(DEFAULT_CONFIG.display.unicode, undefined);
 });
 
-test('bundled plugin config omits display.unicode and enables display.showQuotaCapacity', async () => {
+test('bundled plugin config omits display.unicode and enables display.showQuotaCapacity and showQuotaBudget', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hud-config-bundled-'));
   const dataDir = path.join(tmp, 'data');
   const workspace = path.join(tmp, 'workspace');
@@ -72,10 +73,12 @@ test('bundled plugin config omits display.unicode and enables display.showQuotaC
     const rawBundled = JSON.parse(fs.readFileSync(getBundledConfigPath(), 'utf8'));
     assert.equal(rawBundled.display.unicode, undefined);
     assert.equal(rawBundled.display.showQuotaCapacity, true);
+    assert.equal(rawBundled.display.showQuotaBudget, true);
 
     const config = await withEnv({ AGY_HUD_DATA_DIR: dataDir }, () => loadConfig(workspace));
     assert.equal(config.display.unicode, undefined);
     assert.equal(config.display.showQuotaCapacity, true);
+    assert.equal(config.display.showQuotaBudget, true);
     assert.equal(config.enabled, true);
     assert.equal(config.thresholds.warning, 0.7);
     assert.equal(config.thresholds.critical, 0.9);

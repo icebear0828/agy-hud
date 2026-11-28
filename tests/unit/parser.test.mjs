@@ -201,6 +201,82 @@ test('getSessionState accumulates totalApiDurationMs from PLANNER_RESPONSE steps
   }
 });
 
+test('getSessionState aggregates cumulative transcriptTotals across PLANNER_RESPONSE and CHECKPOINT steps', async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hud-parser-totals-'));
+  try {
+    const { getModelPricing } = await import('../../runtime/cost.js');
+    const carbonRate = getModelPricing('gemini-4-carbon-high');
+    const neonRate = getModelPricing('gemini-4-neon-xhigh');
+
+    const transcriptPath = path.join(tempDir, 'transcript.jsonl');
+    fs.writeFileSync(transcriptPath, [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: '2026-11-28T10:00:00Z' }),
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-11-28T10:00:05Z',
+        model: 'gemini-4-carbon-high',
+        input_tokens: 10_000,
+        cache_read_tokens: 0,
+        output_tokens: 1_000,
+      }),
+      JSON.stringify({
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-11-28T10:01:00Z',
+        model: 'gemini-4-neon-xhigh',
+        input_tokens: 5_000,
+        cache_read_tokens: 90_000,
+        output_tokens: 2_000,
+      }),
+      JSON.stringify({
+        step_index: 3,
+        type: 'CHECKPOINT',
+        status: 'DONE',
+        created_at: '2026-11-28T10:02:00Z',
+        input_tokens: 2_000,
+        cache_read_tokens: 95_000,
+        output_tokens: 500,
+      }),
+      JSON.stringify({
+        step_index: 4,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-11-28T10:03:00Z',
+        model: 'gemini-4-neon-xhigh',
+        input_tokens: 1_500,
+        cache_read_tokens: 20_000,
+        output_tokens: 800,
+      }),
+      '',
+    ].join('\n'));
+
+    const state = await getSessionState(transcriptPath);
+    assert.ok(state.transcriptTotals, 'state.transcriptTotals must be populated');
+    assert.equal(state.transcriptTotals.stepsWithUsage, 4);
+    assert.equal(state.transcriptTotals.uncachedIn, 18_500);
+    assert.equal(state.transcriptTotals.cacheRead, 205_000);
+    assert.equal(state.transcriptTotals.out, 4_300);
+
+    const expectedCost =
+      (10_000 * carbonRate.input + 0 * carbonRate.cacheRead + 1_000 * carbonRate.output) / 1e6 +
+      ((5_000 + 2_000 + 1_500) * neonRate.input + (90_000 + 95_000 + 20_000) * neonRate.cacheRead + (2_000 + 500 + 800) * neonRate.output) / 1e6;
+    assert.equal(state.transcriptTotals.costUsd.toFixed(6), expectedCost.toFixed(6));
+
+    assert.deepEqual(state.transcriptTotals.lastTurn, {
+      input_tokens: 1_500,
+      cache_read_input_tokens: 20_000,
+      cache_creation_input_tokens: 0,
+      output_tokens: 800,
+    });
+    assert.ok(state.transcriptTotals.byBucket.google.costUsd > 0);
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
 test('getSessionState reads project memory from HOME without counting memory docs as rules', () => {
   const workspaceDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hud-parser-home-workspace-')));
   const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hud-parser-home-'));

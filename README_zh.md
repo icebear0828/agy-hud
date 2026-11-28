@@ -17,33 +17,34 @@
 agy-hud 支持三种额度（Quota）显示模式：**Table 模式**（默认）、**Compact（紧凑）模式**（内联额度 + 按 Provider 分组迷你条）与 **Models 模式**（单模型双列对比）。
 
 ### Table 模式（默认）
-按 Provider 汇聚 2×2 展示配额周期（`Google 5h/week` 与 `Claude 5h/week`，存在独立池时自动追加 `Argon` 行），并在底部基于实测消耗率反推当前模型的 **5h 与周配额可用/总容量（`≈ Est`）**，切换模型时自动按单价倍率换算。
+按 Provider 汇聚 2×2 展示配额周期（`Google 5h/week` 与 `Claude 5h/week`，存在独立池时自动追加 `Argon` 行），并在底部同时展示 **与模型/缓存率无关的配额池可用美元预算（`≈ 可用费用`）** 与 **当前模型等效 Token 容量（`≈ 估算`）**，结合每日自动同步的上游 Gemini 官方费率与 `transcript.jsonl` 逐轮真实累计账本，切换模型时总额度费用保持恒定、Token 容量自动按单价换算。
 
 ```
-icebear2451@gmail.com │ agy-hud │ ⎇ main │ Gemini 4 Carbon(H) │ Google AI Ultra │ Today $1.43 | Week $3.17
-⚿ Tokens 172.3k (in: 2.8k, out: 35.3k, cache: 134.3k) │ cache 98.0% (134.3k/137.1k) │ ⛁ 137.1k/1M [█░░░░░░░░░] 14%
+icebear2451@gmail.com │ agy-hud │ ⎇ main │ Gemini 4 Carbon(H) │ Google AI Ultra │ Today $123.23 | Week $378.34
+⚿ Tokens 29.2M (in: 1.2M, out: 186k, cache: 27.8M) │ cache 98.6% (221.4k/224.6k) │ ⛁ 224.6k/1M [██░░░░░░░░] 22%
 1 MEMORY.md │ 1 hooks
   ───────────────────────────────────────────────────────────────────
-  Google 5h   [█████░]  90% ~2h35m │ Claude 5h   [██████] 100% ~4h59m
-  Google week [███░░░]  52% ~4d9h  │ Claude week [██████] 100% ~4d0h
-  ≈ Est (Gemini 4 Carbon): 5h ~15.5M/17.2M tok │ week ~51M/97.5M tok
+  Google 5h   [█████░]  83% ~2h4m  │ Claude 5h   [██████] 100% ~4h59m
+  Google week [███░░░]  49% ~4d9h  │ Claude week [██████] 100% ~4d0h
+  ≈ 可用费用 (Google): 5h ~$163.01/$196.49 │ 周 ~$362.25/$732.44
+  ≈ 估算 (Gemini 4 Carbon): 5h ~544M/655M tok │ 周 ~1.2B/2.4B tok
 ```
 
 ### Compact（紧凑）模式
-极度节省空间，将当前模型的最紧配额百分比、重置倒计时及估算可用/总 Token 容量直接嵌入第 2 行末尾，并在下方展示按家族去重的迷你进度条。
+极度节省空间，将当前模型的最紧配额百分比、重置倒计时、可用/总美元预算及估算 Token 容量直接嵌入第 2 行末尾，并在下方展示按家族去重的迷你进度条。
 
 ```
 icebear2451@gmail.com │ agy-hud │ ⎇ main │ Gemini 4 Carbon(H) │ Google AI Ultra
-⚿ Tokens 172.3k │ ⛁ 137.1k/1M [█░░░░░░░░░] 14% │ Quota: 52% ~4d9h (~51M/97.5M)
+⚿ Tokens 29.2M │ ⛁ 224.6k/1M [██░░░░░░░░] 22% │ Quota: 49% ~4d9h (~$362.25/$732.44 · ~1.2B/2.4B)
 1 MEMORY.md │ 1 hooks
-Anthropic: Opus███ Sonnet███ │ OpenAI: GPT███ │ Google: Flash██░
+Anthropic: Opus███ Sonnet███ │ OpenAI: GPT███ │ Google: Carbon██░
 ```
 
 ### 布局结构说明
-- **第一行**（身份与费用层）：当前活跃登录邮箱/用户名、工作目录、Git 分支、模型缩写名（如 `Gemini 4 Carbon(H)`、`Sonnet 5.5(H)`）、套餐等级，以及可选的按轮增量等效 API 费用（`Cost` / `Today` / `Week`）与生成速率。
-- **第二行**（资源层）：会话累计 Token 明细（`in`、`out`、`cache`——缓存为零时自动隐藏）、可选的单轮缓存命中率徽章、上下文窗口进度条；Compact 模式下附带当前模型紧约束配额与估算剩余容量。
+- **第一行**（身份与费用层）：当前活跃登录邮箱/用户名、工作目录、Git 分支、模型缩写名（如 `Gemini 4 Carbon(H)`、`Gemini 4 Neon(XH)`、`Sonnet 5.5(H)`）、套餐等级，以及可选的逐轮真实累计等效 API 费用（`Cost` / `Today` / `Week`）与生成速率。
+- **第二行**（资源层）：会话逐轮真实累计 Token 明细（`in`、`out`、`cache`——缓存为零时自动隐藏）、可选的单轮缓存命中率徽章、当前上下文窗口进度条；Compact 模式下附带当前模型紧约束配额、可用美元预算与估算 Token 容量。
 - **第三行**（元数据层）：项目记忆文件（`AGENTS.md` / `GEMINI.md` / `CLAUDE.md` / `MEMORY.md`）、Rules、MCP、Hooks——**只显示非零项**；全部为零时整行省略。
-- **额度与容量估算行**：真实 5h / 周剩余配额百分比及重置倒计时（`~2h35m`、`~4d9h`），以及 `≈ Est` 当前模型剩余/总可用 Token 反推估算（带 `*` 表示本周期掉点未满 2% 时沿用的上一周期先验值）。
+- **额度、可用费用与容量估算行**：真实 5h / 周剩余配额百分比及重置倒计时（`~2h4m`、`~4d9h`），下方展示 `≈ 可用费用`（当前配额池剩余/总额度美元预算，跨模型切换保持一致）与 `≈ 估算`（当前模型剩余/总可用 Token 反推估算，带 `*` 表示本周期掉点未满 2% 时使用的上一周期/历史日志先验值）。
 
 ---
 
@@ -211,6 +212,7 @@ powershell -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.c
     "showCurrentDir": true,
     "showUsername": true,
     "username": "",
+    "showQuotaBudget": true,
     "showQuotaCapacity": true,
     "showTurnCacheHitRate": false,
     "showImageQuota": false,
@@ -240,7 +242,8 @@ powershell -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.c
   - `showCurrentDir`：是否显示当前工作目录名。
   - `showUsername`：是否在第一行显示活跃账号邮箱/用户名。
   - `username`：自定义显示名称以覆盖登录邮箱或系统用户名。
-  - `showQuotaCapacity`：是否展示 5h 与周配额 Token 容量反推估算（`≈ Est`，默认开启 `true`）。
+  - `showQuotaBudget`：是否展示 5h 与周配额池可用/总美元预算（`≈ 可用费用` / `≈ Budget`，默认开启 `true`，跨模型切换保持一致）。
+  - `showQuotaCapacity`：是否展示 5h 与周配额 Token 容量反推估算（`≈ 估算` / `≈ Est`，默认开启 `true`）。
   - `showTurnCacheHitRate`：是否在第 2 行显示单轮 Prompt 缓存命中率徽章。
   - `showImageQuota`：是否在第 2 行显示生图模型配额进度条。
   - `showSpeed`：是否显示 Token 输出生成速率（`out: X tok/s`）。

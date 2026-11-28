@@ -933,4 +933,146 @@ describe('renderer / quota lines', () => {
       assert.doesNotMatch(outWithoutCap, /\(~420k\/600k\)/);
     });
   });
+
+  describe('quota available USD budget rendering', () => {
+    const strip = s => s.replace(/\x1b\[[0-9;]*m/g, '');
+    const now = Date.now();
+    const googleAgyData = {
+      model: { id: 'gemini-4-carbon-high', display_name: 'Gemini 4 Carbon (High)' },
+      context_window: { total_input_tokens: 1000, total_output_tokens: 200, used_percentage: 5 },
+    };
+    const googleQuotaData = [
+      {
+        id: 'gemini-4-carbon-high',
+        displayName: 'Gemini 4 Carbon (High)',
+        modelProvider: 'MODEL_PROVIDER_GOOGLE',
+        remainingFraction: 0.83,
+        resetTime: new Date(now + 2 * 3600_000).toISOString(),
+        windows: {
+          fiveHour: { remainingFraction: 0.83, resetTime: new Date(now + 2 * 3600_000).toISOString(), observedAt: now },
+          weekly: { remainingFraction: 0.495, resetTime: new Date(now + 4 * 86400_000).toISOString(), observedAt: now },
+        },
+      },
+    ];
+    const fullCap = {
+      bucket: 'google',
+      modelName: 'Gemini 4 Carbon',
+      modelKey: 'gemini-4-carbon',
+      fiveHour: {
+        status: 'ready',
+        confidence: 'high',
+        isPrior: false,
+        remainingTokens: 544_000_000,
+        totalTokens: 655_000_000,
+        remainingUsd: 163.01,
+        totalUsd: 196.49,
+        remainingFraction: 0.83,
+        exhausted: false,
+      },
+      weekly: {
+        status: 'ready',
+        confidence: 'high',
+        isPrior: false,
+        remainingTokens: 1_210_000_000,
+        totalTokens: 2_440_000_000,
+        remainingUsd: 362.25,
+        totalUsd: 732.44,
+        remainingFraction: 0.495,
+        exhausted: false,
+      },
+      criticalWindow: 'weekly',
+      critical: {
+        status: 'ready',
+        confidence: 'high',
+        isPrior: false,
+        remainingTokens: 1_210_000_000,
+        totalTokens: 2_440_000_000,
+        remainingUsd: 362.25,
+        totalUsd: 732.44,
+        remainingFraction: 0.495,
+        exhausted: false,
+      },
+    };
+
+    test('renders Budget line above Est line in EN/ZH x Unicode/ASCII within 78 columns', () => {
+      const cases = [
+        {
+          lang: 'en',
+          unicode: true,
+          expectedBudget: '  ≈ Budget (Google): 5h ~$163.01/$196.49 │ week ~$362.25/$732.44',
+          expectedEst: '  ≈ Est (Gemini 4 Carbon): 5h ~544M/655M tok │ week ~1.2B/2.4B tok',
+        },
+        {
+          lang: 'zh',
+          unicode: true,
+          expectedBudget: '  ≈ 可用费用 (Google): 5h ~$163.01/$196.49 │ 周 ~$362.25/$732.44',
+          expectedEst: '  ≈ 估算 (Gemini 4 Carbon): 5h ~544M/655M tok │ 周 ~1.2B/2.4B tok',
+        },
+        {
+          lang: 'en',
+          unicode: false,
+          expectedBudget: '  ~ Budget (Google): 5h ~$163.01/$196.49 | week ~$362.25/$732.44',
+          expectedEst: '  ~ Est (Gemini 4 Carbon): 5h ~544M/655M tok | week ~1.2B/2.4B tok',
+        },
+      ];
+
+      for (const c of cases) {
+        const clean = strip(renderHUD(
+          { steps: 1, branch: 'main', quotaCapacity: fullCap },
+          googleAgyData,
+          { language: c.lang, display: { quotaStyle: 'table', unicode: c.unicode } },
+          googleQuotaData
+        ));
+        const lines = clean.split('\n');
+        assert.equal(lines.at(-2), c.expectedBudget);
+        assert.equal(lines.at(-1), c.expectedEst);
+        assert.ok(visibleColumnWidth(lines.at(-2)) <= 78);
+        assert.ok(visibleColumnWidth(lines.at(-1)) <= 78);
+      }
+    });
+
+    test('supports prior (*), exhausted ($0), independent showQuotaBudget / showQuotaCapacity toggles, and compact mode', () => {
+      const priorExhausted = {
+        ...fullCap,
+        fiveHour: { ...fullCap.fiveHour, remainingUsd: 0, remainingTokens: 0, remainingFraction: 0, exhausted: true },
+        weekly: { ...fullCap.weekly, isPrior: true, confidence: 'prior' },
+      };
+      const clean = strip(renderHUD(
+        { steps: 1, branch: 'main', quotaCapacity: priorExhausted },
+        googleAgyData,
+        { language: 'en', display: { unicode: true } },
+        googleQuotaData
+      ));
+      assert.equal(clean.split('\n').at(-2), '  ≈ Budget (Google): 5h $0/$196.49 │ week ~$362.25/$732.44*');
+
+      // Only Budget enabled (Est hidden)
+      const budgetOnly = strip(renderHUD(
+        { steps: 1, branch: 'main', quotaCapacity: fullCap },
+        googleAgyData,
+        { language: 'en', display: { unicode: true, showQuotaBudget: true, showQuotaCapacity: false } },
+        googleQuotaData
+      ));
+      assert.match(budgetOnly, /Budget \(Google\)/);
+      assert.doesNotMatch(budgetOnly, /Est \(/);
+
+      // Only Est enabled (Budget hidden)
+      const estOnly = strip(renderHUD(
+        { steps: 1, branch: 'main', quotaCapacity: fullCap },
+        googleAgyData,
+        { language: 'en', display: { unicode: true, showQuotaBudget: false, showQuotaCapacity: true } },
+        googleQuotaData
+      ));
+      assert.doesNotMatch(estOnly, /Budget \(Google\)/);
+      assert.match(estOnly, /Est \(Gemini 4 Carbon\)/);
+
+      // Compact mode inline budget + tokens
+      const compactClean = strip(renderHUD(
+        { steps: 1, branch: 'main', quotaCapacity: fullCap },
+        googleAgyData,
+        { language: 'en', display: { quotaStyle: 'compact', unicode: true } },
+        googleQuotaData
+      ));
+      assert.match(compactClean, /Quota: 49% ~4d0h \(~\$362\.25\/\$732\.44 · ~1\.2B\/2\.4B\)/);
+    });
+  });
 });

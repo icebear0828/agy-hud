@@ -283,3 +283,112 @@ test('minor sevenDayResetAt jitter (<= 30m) does not wipe accumulated weekly spe
   const totals = getCostTotals({ session_id: 's1', cost: { total_cost_usd: 2.50 } }, { sevenDayResetAt: resetJittered }, deps(NOON));
   assert.equal(totals.weekUsd, 2.50, 'minor resetTime jitter must not zero out weekly spend');
 });
+
+test('state.transcriptTotals accrues multi-turn and post-compaction spend accurately even when context_window shrinks', () => {
+  const opts = { sevenDayResetAt: new Date(NOON + 5 * DAY_MS) };
+
+  // Turn 1 started today inside the current week
+  let totals = getCostTotals(
+    {
+      session_id: 'compacted-sess',
+      model: { id: 'gemini-4-carbon-high' },
+      context_window: { total_input_tokens: 400_000, total_output_tokens: 10_000 },
+    },
+    opts,
+    deps(NOON),
+    {
+      transcriptTotals: {
+        stepsWithUsage: 5,
+        uncachedIn: 200_000,
+        cacheRead: 1_800_000,
+        cacheWrite: 0,
+        out: 10_000,
+        costUsd: 0.68,
+        steps: [
+          { ts: NOON - 10_000, costUsd: 0.68 },
+        ],
+      },
+    }
+  );
+  assert.equal(totals.todayUsd.toFixed(4), '0.6800');
+  assert.equal(totals.weekUsd.toFixed(4), '0.6800');
+  assert.equal(totals.sessionUsd.toFixed(4), '0.6800');
+
+  // Turn 2 after /compact: context_window.total_input_tokens SHRINKS from 400k to 120k,
+  // while cumulative transcriptTotals.costUsd advances from $0.68 to $1.15!
+  totals = getCostTotals(
+    {
+      session_id: 'compacted-sess',
+      model: { id: 'gemini-4-carbon-high' },
+      context_window: { total_input_tokens: 120_000, total_output_tokens: 15_000 },
+    },
+    opts,
+    deps(NOON + 5000),
+    {
+      transcriptTotals: {
+        stepsWithUsage: 6,
+        uncachedIn: 350_000,
+        cacheRead: 3_000_000,
+        cacheWrite: 0,
+        out: 15_000,
+        costUsd: 1.15,
+        steps: [
+          { ts: NOON - 10_000, costUsd: 0.68 },
+          { ts: NOON + 4_000, costUsd: 0.47 },
+        ],
+      },
+    }
+  );
+  assert.equal(totals.todayUsd.toFixed(4), '1.1500');
+  assert.equal(totals.weekUsd.toFixed(4), '1.1500');
+  assert.equal(totals.sessionUsd.toFixed(4), '1.1500');
+});
+
+test('v1 -> v2 ledger migration backfills todayUsd and weekUsd once from brain transcripts when present', () => {
+  const carbonRate = getModelPricing('gemini-4-carbon-high');
+  const brainConvDir = path.join(tempDir, 'brain', 'conv-1', '.system_generated', 'logs');
+  fs.mkdirSync(brainConvDir, { recursive: true });
+  const yesterdayIso = new Date(NOON - DAY_MS).toISOString();
+  const todayIso = new Date(NOON - 60_000).toISOString();
+  fs.writeFileSync(path.join(brainConvDir, 'transcript.jsonl'), [
+    JSON.stringify({
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: yesterdayIso,
+      model: 'gemini-4-carbon-high',
+      input_tokens: 1_000_000,
+      cache_read_tokens: 0,
+      output_tokens: 0,
+    }),
+    JSON.stringify({
+      step_index: 2,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: todayIso,
+      model: 'gemini-4-carbon-high',
+      input_tokens: 500_000,
+      cache_read_tokens: 0,
+      output_tokens: 100_000,
+    }),
+    '',
+  ].join('\n'));
+
+  // Write legacy v1 daily-cost.json (no version field) with undercounted session cost
+  fs.writeFileSync(getDailyCostLedgerPath(tempDir), JSON.stringify({
+    date: localDateKey(NOON),
+    sessions: {
+      'conv-1': { baseline: 0, weekBaseline: 0, total: 0.05, ts: NOON - 60_000 },
+    },
+    week: { start: NOON - 2 * DAY_MS, carry: 0 },
+  }));
+
+  const opts = { sevenDayResetAt: new Date(NOON + 5 * DAY_MS) };
+  const totals = getCostTotals({}, opts, deps(NOON));
+
+  const expectedYesterday = 1.0 * carbonRate.input;
+  const expectedToday = 0.5 * carbonRate.input + 0.1 * carbonRate.output;
+  assert.equal(totals.todayUsd.toFixed(4), expectedToday.toFixed(4));
+  assert.equal(totals.weekUsd.toFixed(4), (expectedYesterday + expectedToday).toFixed(4));
+  assert.equal(readLedger().version, 2);
+});
