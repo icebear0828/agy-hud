@@ -271,7 +271,8 @@ agy-hud/
 │   ├── encoding.js            # 控制台编码与 Unicode 检测器
 │   ├── parser.js              # 工作区元数据、transcript 日志与实时 stdin 配额解析
 │   ├── paths.js               # 跨平台路径解析工具集
-│   ├── quota-capacity.js      # 5h 与周配额 Token 容量估算器及 v2 账本
+│   ├── pricing.json           # 自动同步的上游 Gemini 模型定价表
+│   ├── quota-capacity.js      # 5h 与周配额 Token 容量估算器及 v3 账本
 │   ├── quota.js               # SWR 额度获取主协调器
 │   ├── quota/                 # 额度与身份认证子模块
 │   │   ├── cache.js           # 原子化 JSON 缓存读写（v3 schema + stdin 落盘）
@@ -286,17 +287,20 @@ agy-hud/
 │   ├── speed.js               # Token 输出生成速率计算
 │   ├── statusline-installer.js# 向 settings.json 写入 statusLine 命令及 Windows shim
 │   ├── uninstall.js           # 清理与卸载 HUD 运行时文件
-│   └── update-checker.js      # 后台检查新版本 Release
+│   └── update-checker.js      # 后台检查新版本与动态同步 Gemini 定价表
 ├── scripts/
 │   ├── install.sh             # 一行安装入口 — macOS/Linux
 │   ├── install.ps1            # 一行安装入口 — Windows PowerShell
 │   ├── bootstrap.sh           # 修复用入口（被 install.sh 调用）
 │   ├── bootstrap.js           # 实际下载 + 配置逻辑
 │   ├── configure-utf8.ps1     # 可选：Windows UTF-8 终端配置与 Git 编码助手
+│   ├── sync-pricing.mjs       # 上游 Gemini 模型定价同步脚本
 │   ├── verify-display.js      # E2E：安装 + 引导 + 起 PTY agy 并断言 HUD 渲染
 │   └── diagnose-auth.js
 ├── tests/unit/                # 模块化单元测试目录 (node --test)
-├── .github/workflows/e2e.yml  # 跨平台 CI 自动化矩阵
+├── .github/workflows/
+│   ├── e2e.yml                # 跨平台 CI 自动化矩阵
+│   └── sync-pricing.yml       # 每日自动拉取上游 Gemini 定价并提 PR
 └── release.sh                 # npm test → E2E 检查 → 打包 zip → Github Release
 ```
 

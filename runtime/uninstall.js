@@ -83,6 +83,7 @@ function removeExtraFiles(root, options = {}) {
     path.join(root, 'agy-hud-token.json'),
     path.join(root, 'agy-hud-quota-cache.json'),
     path.join(root, 'agy-hud-update-status.json'),
+    path.join(root, 'agy-hud-pricing-cache.json'),
     path.join(root, 'quota-capacity.json'),
     path.join(root, 'agy-hud-refresh.lock'),
     path.join(root, 'agy-hud-error.log'),

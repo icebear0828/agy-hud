@@ -14,7 +14,7 @@ const {
   modelIncludesCacheInInput,
 } = require('./renderer/format.js');
 
-const LEDGER_VERSION = 2;
+const LEDGER_VERSION = 3;
 const MIN_DELTA_Q_5H = 0.02;
 const MIN_DELTA_Q_WEEKLY = 0.01;
 const MIN_OBSERVED_TOKENS = 1000;
@@ -47,10 +47,12 @@ const FALLBACK_MODEL_PRICING = [
   { key: 'opus',   pattern: /opus/i,   input: 15.00, output: 75.00, cacheRead: 1.50 },
   { key: 'sonnet', pattern: /sonnet/i, input: 3.00,  output: 15.00, cacheRead: 0.30 },
   { key: 'haiku',  pattern: /haiku/i,  input: 0.80,  output: 4.00,  cacheRead: 0.08 },
-  { key: 'argon',  pattern: /argon/i,  input: 1.25,  output: 5.00,  cacheRead: 0.3125 },
-  { key: 'carbon', pattern: /carbon/i, input: 1.25,  output: 5.00,  cacheRead: 0.3125 },
-  { key: 'pro',    pattern: /pro/i,    input: 1.25,  output: 5.00,  cacheRead: 0.3125 },
-  { key: 'flash',  pattern: /flash/i,  input: 0.075, output: 0.30,  cacheRead: 0.01875 },
+  { key: 'argon',  pattern: /argon/i,  input: 3.00,  output: 18.00, cacheRead: 0.30 },
+  { key: 'neon',   pattern: /neon/i,   input: 3.00,  output: 15.00, cacheRead: 0.15 },
+  { key: 'carbon', pattern: /carbon/i, input: 2.00,  output: 10.00, cacheRead: 0.10 },
+  { key: 'hydrogen', pattern: /hydrogen/i, input: 1.50, output: 7.50, cacheRead: 0.075 },
+  { key: 'pro',    pattern: /pro/i,    input: 2.00,  output: 12.00, cacheRead: 0.20 },
+  { key: 'flash',  pattern: /flash/i,  input: 0.60,  output: 4.00,  cacheRead: 0.06 },
   { key: 'gpt4',   pattern: /gpt-?4/i, input: 2.50,  output: 10.00, cacheRead: 1.25 },
   { key: 'gpt',    pattern: /gpt/i,    input: 0.50,  output: 2.00,  cacheRead: 0.125 },
 ];
@@ -123,6 +125,10 @@ function resolveModelPricingKey(modelNameOrId) {
   const raw = typeof modelNameOrId === 'string'
     ? modelNameOrId
     : (modelNameOrId?.id || modelNameOrId?.display_name || modelNameOrId?.displayName || '');
+  if (typeof costModule.resolveGeminiPricingMatch === 'function') {
+    const geminiMatch = costModule.resolveGeminiPricingMatch(raw);
+    if (geminiMatch && geminiMatch.key) return geminiMatch.key;
+  }
   const entry = FALLBACK_MODEL_PRICING.find(p => p.pattern.test(String(raw)));
   return entry ? entry.key : 'default';
 }
@@ -1018,19 +1024,96 @@ function migrateV1Ledger(raw) {
   return raw;
 }
 
+const V2_TO_V3_KEY_MAP = {
+  carbon: 'gemini-4-carbon',
+  argon: 'gemini-4-argon',
+  neon: 'gemini-4-neon',
+  hydrogen: 'gemini-4-hydrogen',
+  pro: 'gemini-3.1-pro',
+  flash: 'gemini-3.8-flash',
+};
+
+function rekeyModelMapToV3(modelMap) {
+  if (!isObject(modelMap)) return false;
+  let changed = false;
+  for (const [oldKey, canonicalKey] of Object.entries(V2_TO_V3_KEY_MAP)) {
+    if (!isObject(modelMap[oldKey])) continue;
+    const counts = modelMap[oldKey];
+    addModelCounts(
+      modelMap,
+      canonicalKey,
+      Math.max(0, Number(counts.in) || 0),
+      Math.max(0, Number(counts.out) || 0),
+      Math.max(0, Number(counts.cache) || 0)
+    );
+    delete modelMap[oldKey];
+    changed = true;
+  }
+  return changed;
+}
+
+function migrateV2Ledger(raw) {
+  if (!isObject(raw) || raw.version !== 2 || !isObject(raw.accounts)) return raw;
+  raw.version = LEDGER_VERSION;
+
+  for (const account of Object.values(raw.accounts)) {
+    if (!isObject(account)) continue;
+    if (isObject(account.sessions)) {
+      for (const sess of Object.values(account.sessions)) {
+        if (isObject(sess) && V2_TO_V3_KEY_MAP[sess.modelKey]) {
+          sess.modelKey = V2_TO_V3_KEY_MAP[sess.modelKey];
+        }
+      }
+    }
+
+    if (!isObject(account.buckets)) continue;
+    for (const bKey of ['google', 'argon']) {
+      const bucket = account.buckets[bKey];
+      if (!isObject(bucket)) continue;
+
+      // Clear v2 priors stored under legacy hardcoded unit scales
+      bucket.prior = {};
+
+      if (!isObject(bucket.windows)) continue;
+      for (const winType of ['fiveHour', 'weekly']) {
+        const win = bucket.windows[winType];
+        if (!isObject(win)) continue;
+        const obsChanged = rekeyModelMapToV3(win.byModel);
+        const pendChanged = rekeyModelMapToV3(win.pendingByModel);
+        if (obsChanged || pendChanged || isObject(win.byModel)) {
+          const obsUnits = recomputeMapUnits(win.byModel);
+          const pendUnits = recomputeMapUnits(win.pendingByModel);
+          if (obsUnits > 0 || pendUnits > 0) {
+            win.observedUnits = obsUnits;
+            win.lastTickUnits = obsUnits;
+            win.liveUnits = obsUnits + pendUnits;
+          }
+        }
+      }
+    }
+  }
+
+  return raw;
+}
+
 function readLedger(ledgerPath) {
   try {
     const raw = JSON.parse(fs.readFileSync(ledgerPath, 'utf8'));
     if (!isObject(raw) || !isObject(raw.accounts)) {
       return null;
     }
-    if (raw.version === 1) {
-      return migrateV1Ledger(raw);
+    let migrated = raw;
+    if (migrated.version === 1) {
+      migrated = migrateV1Ledger(migrated);
+      migrated.version = 2;
     }
-    if (raw.version !== LEDGER_VERSION) {
+    if (migrated.version === 2) {
+      migrated = migrateV2Ledger(migrated);
+    }
+    if (migrated.version !== LEDGER_VERSION) {
       return null;
     }
-    return raw;
+    return migrated;
   } catch {
     return null;
   }

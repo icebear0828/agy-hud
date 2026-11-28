@@ -271,7 +271,8 @@ agy-hud/
 │   ├── encoding.js            # console encoding & Unicode detector
 │   ├── parser.js              # workspace metadata, transcript & live stdin quota parser
 │   ├── paths.js               # cross-platform path resolution helpers
-│   ├── quota-capacity.js      # 5h & weekly token capacity estimator & v2 ledger
+│   ├── pricing.json           # auto-synced upstream Gemini model pricing table
+│   ├── quota-capacity.js      # 5h & weekly token capacity estimator & v3 ledger
 │   ├── quota.js               # SWR quota orchestrator
 │   ├── quota/                 # quota & auth submodules
 │   │   ├── cache.js           # atomic JSON caching (v3 schema + stdin persistence)
@@ -286,17 +287,20 @@ agy-hud/
 │   ├── speed.js               # token output speed calculation
 │   ├── statusline-installer.js# writes settings.json statusLine settings & Windows shims
 │   ├── uninstall.js           # cleans and purges runtime files
-│   └── update-checker.js      # background release version checker
+│   └── update-checker.js      # background release & dynamic Gemini pricing sync
 ├── scripts/
 │   ├── install.sh             # one-command installer — macOS/Linux
 │   ├── install.ps1            # one-command installer — Windows PowerShell
 │   ├── bootstrap.sh           # repair-only entry (called by install.sh)
 │   ├── bootstrap.js           # actual download + configure logic
 │   ├── configure-utf8.ps1     # optional Windows UTF-8 profile + Git encoding helper
+│   ├── sync-pricing.mjs       # upstream Gemini model pricing sync script
 │   ├── verify-display.js      # E2E: install + bootstrap + PTY-spawn agy + assert HUD
 │   └── diagnose-auth.js
 ├── tests/unit/                # modular unit tests (node --test)
-├── .github/workflows/e2e.yml  # cross-platform CI matrix
+├── .github/workflows/
+│   ├── e2e.yml                # cross-platform CI matrix
+│   └── sync-pricing.yml       # daily upstream Gemini pricing sync PR workflow
 └── release.sh                 # npm test → E2E gate → zip → gh release
 ```
 

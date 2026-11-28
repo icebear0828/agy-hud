@@ -21,6 +21,7 @@ const RUNTIME_FILES = [
   'runtime/encoding.js',
   'runtime/parser.js',
   'runtime/paths.js',
+  'runtime/pricing.json',
   'runtime/quota-capacity.js',
   'runtime/quota.js',
   'runtime/quota/cache.js',
@@ -284,11 +285,13 @@ async function installRuntime(options = {}) {
     throw error;
   }
 
-  // Clear stale update-check status after a successful install/upgrade so
-  // users don't keep seeing an outdated update banner.
-  const updateStatusPath = path.join(antigravityRoot, 'agy-hud-update-status.json');
-  if (fs.existsSync(updateStatusPath)) {
-    try { fs.rmSync(updateStatusPath, { force: true }); } catch {}
+  // Clear stale update-check status and dynamic pricing cache after a successful
+  // install/upgrade so bundled runtime/pricing.json and fresh version state win.
+  for (const staleFile of ['agy-hud-update-status.json', 'agy-hud-pricing-cache.json']) {
+    const stalePath = path.join(antigravityRoot, staleFile);
+    if (fs.existsSync(stalePath)) {
+      try { fs.rmSync(stalePath, { force: true }); } catch {}
+    }
   }
 
   const installerPath = path.join(runtimeDir, 'runtime', 'statusline-installer.js');

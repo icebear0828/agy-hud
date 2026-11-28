@@ -42,11 +42,12 @@ function simplifyModelName(name) {
 }
 
 const COMPACT_NAME_RULES = [
-  [/^Gemini [\d.]+ (Flash|Pro|Argon|Carbon|Hydrogen).*/i, (_, fam) => fam[0].toUpperCase() + fam.slice(1).toLowerCase()],
+  [/^Gemini [\d.]+ (Flash|Pro|Argon|Carbon|Neon|Hydrogen).*/i, (_, fam) => fam[0].toUpperCase() + fam.slice(1).toLowerCase()],
   [/^Claude (\w+) [\d.]+ \((\w+)\)/i, (_, fam) => fam],
   [/^GPT-OSS .*/i, () => 'GPT'],
   [/gemini-.*argon/i, () => 'Argon'],
   [/gemini-.*carbon/i, () => 'Carbon'],
+  [/gemini-.*neon/i, () => 'Neon'],
   [/gemini-.*hydrogen/i, () => 'Hydrogen'],
   [/gemini-.*flash/i, () => 'Flash'],
   [/gemini-.*pro/i, () => 'Pro'],

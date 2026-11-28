@@ -35,7 +35,7 @@ function walkRuntimeFiles(dir, baseDir = projectRoot) {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
       entries.push(...walkRuntimeFiles(full, baseDir));
-    } else if (entry.isFile() && (entry.name.endsWith('.js') || entry.name === 'agy-hud.config.json')) {
+    } else if (entry.isFile() && (entry.name.endsWith('.js') || entry.name === 'agy-hud.config.json' || entry.name === 'pricing.json')) {
       entries.push(path.relative(baseDir, full).replace(/\\/g, '/'));
     }
   }
@@ -320,17 +320,21 @@ test('bootstrap migrates legacy runtime config and preserves persistent global c
   }
 });
 
-test('bootstrap clears stale agy-hud-update-status.json on successful install', async () => {
+test('bootstrap clears stale agy-hud-update-status.json and agy-hud-pricing-cache.json on successful install', async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hud-clear-update-status-'));
   try {
     const root = path.join(home, '.gemini', 'antigravity-cli');
     const updateStatusPath = path.join(root, 'agy-hud-update-status.json');
+    const pricingCachePath = path.join(root, 'agy-hud-pricing-cache.json');
     fs.mkdirSync(root, { recursive: true });
     fs.writeFileSync(updateStatusPath, JSON.stringify({
       lastCheck: Date.now(),
       updateAvailable: true,
       latestVersion: '9.9.9',
       localVersion: '0.3.2',
+    }));
+    fs.writeFileSync(pricingCachePath, JSON.stringify({
+      models: { 'gemini-4-neon': { input: 99, output: 199, cacheRead: 9.9 } },
     }));
 
     await installRuntime({
@@ -348,6 +352,7 @@ test('bootstrap clears stale agy-hud-update-status.json on successful install', 
     });
 
     assert.equal(fs.existsSync(updateStatusPath), false);
+    assert.equal(fs.existsSync(pricingCachePath), false);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

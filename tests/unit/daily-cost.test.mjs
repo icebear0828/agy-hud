@@ -168,7 +168,10 @@ test('legacy ledger without week.start preserves active session weekly spend', (
   assert.equal(totals.weekUsd, 2.5, 'legacy week.start === 0 must not wipe active week spend');
 });
 
+import { getModelPricing } from '../../runtime/cost.js';
+
 test('computes token-based session cost even when state is null', () => {
+  const flashRate = getModelPricing('gemini-3.8-flash');
   const baseStdin = {
     session_id: 'token-only',
     model: { id: 'gemini-3.8-flash' },
@@ -187,28 +190,30 @@ test('computes token-based session cost even when state is null', () => {
       total_output_tokens: 20_000,
     },
   };
-  // Delta: +100k input ($0.0075) + +10k output ($0.003) = $0.0105
-  assert.equal(todayUsd(nextStdin, undefined, deps(NOON + 1000), null)?.toFixed(4), '0.0105');
+  const expectedDelta = 0.1 * flashRate.input + 0.01 * flashRate.output;
+  assert.equal(todayUsd(nextStdin, undefined, deps(NOON + 1000), null)?.toFixed(4), expectedDelta.toFixed(4));
 });
 
 test('in-session model switch cheap -> expensive prices only new token deltas, never historical tokens', () => {
   const opts = { sevenDayResetAt: new Date(NOON + 5 * DAY_MS) };
+  const flashRate = getModelPricing('gemini-3.8-flash');
 
-  // Start at 0 on Flash
+  // Start at 0 on Gemini 3.8 Flash
   getCostTotals({
     session_id: 'switch-up',
     model: { id: 'gemini-3.8-flash', display_name: 'Gemini 3.8 Flash (High)' },
     context_window: { total_input_tokens: 0, total_output_tokens: 0 },
   }, opts, deps(NOON));
 
-  // Burn 1,000,000 input + 200,000 output on Flash -> $0.075 + $0.060 = $0.135
+  // Burn 1,000,000 input + 200,000 output on 3.8 Flash
+  const flashTurnCost = 1.0 * flashRate.input + 0.2 * flashRate.output;
   let totals = getCostTotals({
     session_id: 'switch-up',
     model: { id: 'gemini-3.8-flash', display_name: 'Gemini 3.8 Flash (High)' },
     context_window: { total_input_tokens: 1_000_000, total_output_tokens: 200_000 },
   }, opts, deps(NOON + 1000));
-  assert.equal(totals.todayUsd.toFixed(4), '0.1350');
-  assert.equal(totals.sessionUsd.toFixed(4), '0.1350');
+  assert.equal(totals.todayUsd.toFixed(4), flashTurnCost.toFixed(4));
+  assert.equal(totals.sessionUsd.toFixed(4), flashTurnCost.toFixed(4));
 
   // Switch model to Claude Opus 5.5 BEFORE sending any new message (0 delta tokens):
   // Must NOT reprice 1M + 200k historical tokens at Opus ($15/$75 -> $30.00)!
@@ -217,23 +222,24 @@ test('in-session model switch cheap -> expensive prices only new token deltas, n
     model: { id: 'claude-opus-5-5-high', display_name: 'Claude Opus 5.5 (High)' },
     context_window: { total_input_tokens: 1_000_000, total_output_tokens: 200_000 },
   }, opts, deps(NOON + 2000));
-  assert.equal(totals.todayUsd.toFixed(4), '0.1350');
-  assert.equal(totals.sessionUsd.toFixed(4), '0.1350');
+  assert.equal(totals.todayUsd.toFixed(4), flashTurnCost.toFixed(4));
+  assert.equal(totals.sessionUsd.toFixed(4), flashTurnCost.toFixed(4));
 
   // Now send 10k uncached input + 5k output on Opus -> delta = $0.15 + $0.375 = $0.525
-  // Total must be $0.135 + $0.525 = $0.660
+  const expectedAfterOpus = flashTurnCost + 0.525;
   totals = getCostTotals({
     session_id: 'switch-up',
     model: { id: 'claude-opus-5-5-high', display_name: 'Claude Opus 5.5 (High)' },
     context_window: { total_input_tokens: 1_010_000, total_output_tokens: 205_000 },
   }, opts, deps(NOON + 3000));
-  assert.equal(totals.todayUsd.toFixed(4), '0.6600');
-  assert.equal(totals.weekUsd.toFixed(4), '0.6600');
-  assert.equal(totals.sessionUsd.toFixed(4), '0.6600');
+  assert.equal(totals.todayUsd.toFixed(4), expectedAfterOpus.toFixed(4));
+  assert.equal(totals.weekUsd.toFixed(4), expectedAfterOpus.toFixed(4));
+  assert.equal(totals.sessionUsd.toFixed(4), expectedAfterOpus.toFixed(4));
 });
 
 test('in-session model switch expensive -> cheap continues accruing deltas instead of freezing', () => {
   const opts = { sevenDayResetAt: new Date(NOON + 5 * DAY_MS) };
+  const flashRate = getModelPricing('gemini-3.8-flash');
 
   // Start at 0 on Opus
   getCostTotals({
@@ -250,16 +256,17 @@ test('in-session model switch expensive -> cheap continues accruing deltas inste
   }, opts, deps(NOON + 1000));
   assert.equal(totals.todayUsd.toFixed(4), '5.2500');
 
-  // Switch down to Flash and burn +100k input + +10k output -> delta = $0.0075 + $0.0030 = $0.0105
-  // Total must advance to $5.2605 rather than freezing at $5.25!
+  // Switch down to Gemini 3.8 Flash and burn +100k input + +10k output
+  const flashDelta = 0.1 * flashRate.input + 0.01 * flashRate.output;
+  const expectedTotal = 5.25 + flashDelta;
   totals = getCostTotals({
     session_id: 'switch-down',
     model: { id: 'gemini-3.8-flash', display_name: 'Gemini 3.8 Flash (High)' },
     context_window: { total_input_tokens: 200_000, total_output_tokens: 60_000 },
   }, opts, deps(NOON + 2000));
-  assert.equal(totals.todayUsd.toFixed(4), '5.2605');
-  assert.equal(totals.weekUsd.toFixed(4), '5.2605');
-  assert.equal(totals.sessionUsd.toFixed(4), '5.2605');
+  assert.equal(totals.todayUsd.toFixed(4), expectedTotal.toFixed(4));
+  assert.equal(totals.weekUsd.toFixed(4), expectedTotal.toFixed(4));
+  assert.equal(totals.sessionUsd.toFixed(4), expectedTotal.toFixed(4));
 });
 
 test('minor sevenDayResetAt jitter (<= 30m) does not wipe accumulated weekly spend', () => {

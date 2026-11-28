@@ -1,5 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   MODEL_PRICING,
   DEFAULT_PRICING,
@@ -9,6 +12,11 @@ import {
   getSessionCostUsd,
   formatUsd,
 } from '../../runtime/cost.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const bundledPricing = JSON.parse(
+  fs.readFileSync(path.resolve(__dirname, '../../runtime/pricing.json'), 'utf8')
+);
 
 test('getNativeCostUsd extracts native cost from agyData', () => {
   assert.equal(getNativeCostUsd({ cost: { total_cost_usd: 1.5 } }), 1.5);
@@ -29,14 +37,15 @@ test('getNativeCostUsd respects routed models unless allowRoutedCost is set', ()
 });
 
 test('calculateTokenCost calculates estimated cost from tokens and model rates', () => {
-  // Gemini 3.8 Flash: input $0.075/1M, output $0.30/1M, cache read $0.01875/1M
+  // Gemini 3.8 Flash rate comes from synced runtime/pricing.json
+  const flashRate = bundledPricing.models['gemini-3.8-flash'];
   const flashTokens = {
     input_tokens: 1_000_000,
     output_tokens: 1_000_000,
     cache_read_input_tokens: 1_000_000,
   };
   const flashCost = calculateTokenCost('Gemini 3.8 Flash (Medium)', flashTokens);
-  assert.equal(flashCost?.toFixed(5), (0.075 + 0.30 + 0.01875).toFixed(5));
+  assert.equal(flashCost?.toFixed(5), (flashRate.input + flashRate.output + flashRate.cacheRead).toFixed(5));
 
   // Claude 3.5 Sonnet: input $3/1M, output $15/1M, cache read $0.30/1M
   const sonnetTokens = {
@@ -66,9 +75,10 @@ test('getSessionCostUsd prefers native cost, falls back to calculated token cost
       total_output_tokens: 10_000,
     },
   };
+  const flashRate = bundledPricing.models['gemini-3.8-flash'];
   const computed = getSessionCostUsd(withoutNative);
-  // Flash: (100k/1M * 0.075) + (10k/1M * 0.30) = 0.0075 + 0.003 = 0.0105
-  assert.equal(computed?.toFixed(4), (0.0105).toFixed(4));
+  const expected = 0.1 * flashRate.input + 0.01 * flashRate.output;
+  assert.equal(computed?.toFixed(4), expected.toFixed(4));
 });
 
 test('formatUsd formats currencies across thresholds', () => {
@@ -78,17 +88,29 @@ test('formatUsd formats currencies across thresholds', () => {
   assert.equal(formatUsd(0), '$0.00');
 });
 
-test('exports MODEL_PRICING, DEFAULT_PRICING, and getModelPricing including argon and gpt', () => {
+test('exports MODEL_PRICING, DEFAULT_PRICING, and getModelPricing including Gemini 4 elements and gpt', () => {
   assert.ok(Array.isArray(MODEL_PRICING) && MODEL_PRICING.length > 0);
   assert.ok(DEFAULT_PRICING && typeof DEFAULT_PRICING.input === 'number');
 
   const argon = getModelPricing('gemini-4-argon');
-  assert.ok(argon.input > DEFAULT_PRICING.input, 'argon must have dedicated pricing entry');
+  assert.deepEqual(argon, bundledPricing.models['gemini-4-argon']);
+  assert.ok(argon.input > DEFAULT_PRICING.input);
 
   const carbon = getModelPricing('Gemini 4 Carbon (High)');
-  assert.equal(carbon.input, 1.25, 'carbon must use flagship 1.25/5.00 pricing rather than flash default');
-  assert.equal(carbon.output, 5.00);
-  assert.equal(carbon.cacheRead, 0.3125);
+  assert.deepEqual(carbon, bundledPricing.models['gemini-4-carbon']);
+  assert.ok(carbon.input > DEFAULT_PRICING.input);
+
+  const neon = getModelPricing('Gemini 4 Neon (XHigh)');
+  assert.deepEqual(neon, bundledPricing.models['gemini-4-neon']);
+  assert.ok(neon.input > carbon.input, 'Neon must be priced above Carbon per upstream LiteLLM');
+
+  const hydrogen = getModelPricing('Gemini 4 Hydrogen (XHigh)');
+  assert.deepEqual(hydrogen, bundledPricing.models['gemini-4-hydrogen']);
+  assert.ok(hydrogen.input > DEFAULT_PRICING.input, 'Hydrogen must not fall back to DEFAULT_PRICING');
+
+  // Unreleased Gemini 4 codename safeguard: never drop to DEFAULT_PRICING ($0.075)
+  const futureElement = getModelPricing('Gemini 4 Krypton (High)');
+  assert.deepEqual(futureElement, bundledPricing.models['gemini-4-carbon']);
 
   const gptOss = getModelPricing('gpt-oss-120b-medium');
   assert.ok(gptOss.input > DEFAULT_PRICING.input, 'gpt-oss must have gpt pricing entry rather than flash default');

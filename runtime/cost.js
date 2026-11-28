@@ -1,6 +1,174 @@
 'use strict';
 
-// Model pricing per 1,000,000 tokens (USD)
+const fs = require('fs');
+const path = require('path');
+const { resolveAntigravityPath } = require('./paths.js');
+
+const BUNDLED_PRICING_PATH = path.join(__dirname, 'pricing.json');
+
+let _bundledGeminiModels = null;
+let _dynamicCacheState = { path: null, mtimeMs: -1, models: null };
+
+function isValidPriceEntry(entry) {
+  return Boolean(
+    entry &&
+    typeof entry === 'object' &&
+    typeof entry.input === 'number' && Number.isFinite(entry.input) && entry.input >= 0 &&
+    typeof entry.output === 'number' && Number.isFinite(entry.output) && entry.output >= 0 &&
+    typeof entry.cacheRead === 'number' && Number.isFinite(entry.cacheRead) && entry.cacheRead >= 0
+  );
+}
+
+function loadBundledGeminiModels() {
+  if (_bundledGeminiModels !== null) return _bundledGeminiModels;
+  try {
+    const raw = JSON.parse(fs.readFileSync(BUNDLED_PRICING_PATH, 'utf8'));
+    _bundledGeminiModels = (raw && typeof raw.models === 'object' && !Array.isArray(raw.models))
+      ? raw.models
+      : {};
+  } catch {
+    _bundledGeminiModels = {};
+  }
+  return _bundledGeminiModels;
+}
+
+function loadDynamicGeminiModels() {
+  try {
+    const cachePath = resolveAntigravityPath('agy-hud-pricing-cache.json');
+    const stat = fs.statSync(cachePath);
+    if (_dynamicCacheState.path === cachePath && _dynamicCacheState.mtimeMs === stat.mtimeMs) {
+      return _dynamicCacheState.models;
+    }
+    const raw = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+    const models = (raw && typeof raw.models === 'object' && !Array.isArray(raw.models))
+      ? raw.models
+      : null;
+    _dynamicCacheState = { path: cachePath, mtimeMs: stat.mtimeMs, models };
+    return models;
+  } catch {
+    return null;
+  }
+}
+
+function getEffectiveGeminiTable() {
+  const base = loadBundledGeminiModels();
+  const dyn = loadDynamicGeminiModels();
+  return dyn ? { ...base, ...dyn } : base;
+}
+
+/**
+ * Resolve a Gemini model display name or ID against synced `runtime/pricing.json`
+ * (overlaid with `agy-hud-pricing-cache.json` when present).
+ *
+ * @param {string} modelNameOrId
+ * @returns {{ key: string, pricing: { input: number, output: number, cacheRead: number } }|null}
+ */
+function resolveGeminiPricingMatch(modelNameOrId) {
+  const raw = String(modelNameOrId || '').trim();
+  if (!raw) return null;
+  if (!/gemini|\b(?:argon|carbon|neon|hydrogen)\b/i.test(raw)) return null;
+
+  const models = getEffectiveGeminiTable();
+
+  // Normalize display names ("Gemini 4 Neon (XHigh)", "Gemini 3.8 Flash(M)", "Orchestrator (Neon)") -> canonical slug
+  let slug = raw
+    .replace(/^(?:vertex_ai|google|gemini)\//i, '')
+    .split(':')[0]
+    .split('@')[0]
+    .replace(/\s*\((?:xhigh|extra-low|high|medium|low|thinking|xh|h|m|l|th)\)\s*/gi, ' ')
+    .replace(/\s+(?:preview|experimental|beta)\s*$/i, '')
+    .trim()
+    .toLowerCase()
+    .replace(/[\s_]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '');
+
+  if (!slug.startsWith('gemini-')) {
+    const elemMatch = /\b(argon|carbon|neon|hydrogen)\b/i.exec(raw);
+    if (elemMatch) {
+      slug = `gemini-4-${elemMatch[1].toLowerCase()}`;
+    } else {
+      return null;
+    }
+  }
+
+  if (slug === 'gemini-pro-agent' || slug === 'gemini-pro') {
+    slug = 'gemini-3.1-pro';
+  }
+
+  const tryKey = (candidate) => {
+    const entry = models[candidate];
+    if (isValidPriceEntry(entry)) {
+      return {
+        key: candidate,
+        pricing: { input: entry.input, output: entry.output, cacheRead: entry.cacheRead },
+      };
+    }
+    return null;
+  };
+
+  let hit = tryKey(slug);
+  if (hit) return hit;
+
+  // Strip date suffix (-20260501) and known agy routing/tier suffixes iteratively.
+  let cur = slug.replace(/-\d{8}$/, '');
+  for (let i = 0; i < 6; i++) {
+    hit = tryKey(cur);
+    if (hit) return hit;
+
+    const stripped = cur.replace(
+      /-(?:xhigh|extra-low|high|medium|low|thinking|tiered|agent|sonar|preview|latest|customtools)$/,
+      ''
+    );
+    if (stripped !== cur) {
+      cur = stripped;
+      continue;
+    }
+
+    // Handle numbered element iterations e.g. gemini-4-neon2 -> gemini-4-neon
+    const deNumbered = cur.replace(/^(gemini-\d+(?:\.\d+)?-[a-z]+)\d+$/, '$1');
+    if (deNumbered !== cur) {
+      cur = deNumbered;
+      continue;
+    }
+
+    // Handle minor .0 e.g. gemini-4.0-flash -> gemini-4-flash
+    const deZeroed = cur.replace(/^gemini-(\d+)\.0-/, 'gemini-$1-');
+    if (deZeroed !== cur) {
+      cur = deZeroed;
+      continue;
+    }
+    break;
+  }
+
+  // Safe family-level fallback for brand-new unreleased Gemini versions before upstream adds them:
+  // never let an unreleased `Gemini 4 <NewElement>` fall to the $0.075 floor price.
+  if (/^gemini-4(?:-|$)/.test(cur)) {
+    if (/flash-lite|lite/.test(cur)) {
+      return tryKey('gemini-3.5-flash-lite');
+    }
+    if (/flash/.test(cur)) {
+      return tryKey('gemini-3.8-flash');
+    }
+    const carbonFallback = tryKey('gemini-4-carbon');
+    if (carbonFallback) {
+      return { key: cur, pricing: carbonFallback.pricing };
+    }
+  }
+  if (/^gemini-3(?:\.\d+)?-flash-lite/.test(cur)) {
+    return tryKey('gemini-3.5-flash-lite');
+  }
+  if (/^gemini-3(?:\.\d+)?-flash/.test(cur)) {
+    return tryKey('gemini-3.8-flash');
+  }
+  if (/^gemini-3(?:\.\d+)?-pro/.test(cur)) {
+    return tryKey('gemini-3.1-pro');
+  }
+
+  return null;
+}
+
+// Fallback pricing per 1,000,000 tokens (USD) for non-Gemini families & offline safety
 const MODEL_PRICING = [
   {
     pattern: /opus/i,
@@ -21,28 +189,40 @@ const MODEL_PRICING = [
     cacheRead: 0.08,
   },
   {
+    pattern: /neon/i,
+    input: 3.00,
+    output: 15.00,
+    cacheRead: 0.15,
+  },
+  {
     pattern: /argon/i,
-    input: 1.25,
-    output: 5.00,
-    cacheRead: 0.3125,
+    input: 2.00,
+    output: 10.00,
+    cacheRead: 0.10,
   },
   {
     pattern: /carbon/i,
-    input: 1.25,
-    output: 5.00,
-    cacheRead: 0.3125,
+    input: 2.00,
+    output: 10.00,
+    cacheRead: 0.10,
+  },
+  {
+    pattern: /hydrogen/i,
+    input: 1.50,
+    output: 7.50,
+    cacheRead: 0.075,
   },
   {
     pattern: /pro/i,
-    input: 1.25,
-    output: 5.00,
-    cacheRead: 0.3125,
+    input: 2.00,
+    output: 12.00,
+    cacheRead: 0.20,
   },
   {
     pattern: /flash/i,
-    input: 0.075,
-    output: 0.30,
-    cacheRead: 0.01875,
+    input: 0.75,
+    output: 3.75,
+    cacheRead: 0.075,
   },
   {
     pattern: /gpt-?4/i,
@@ -65,6 +245,9 @@ const DEFAULT_PRICING = {
 };
 
 function getModelPricing(modelNameOrId) {
+  const geminiMatch = resolveGeminiPricingMatch(modelNameOrId);
+  if (geminiMatch) return geminiMatch.pricing;
+
   const modelStr = String(modelNameOrId || '');
   return MODEL_PRICING.find(p => p.pattern.test(modelStr)) || DEFAULT_PRICING;
 }
@@ -294,6 +477,7 @@ function formatUsd(amount) {
 module.exports = {
   MODEL_PRICING,
   DEFAULT_PRICING,
+  resolveGeminiPricingMatch,
   getModelPricing,
   getNativeCostUsd,
   extractTokenSnapshot,

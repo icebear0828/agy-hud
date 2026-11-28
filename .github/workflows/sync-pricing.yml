@@ -1,0 +1,74 @@
+name: Sync Gemini Pricing
+
+on:
+  schedule:
+    - cron: '0 2 * * *' # Daily at 02:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
+
+jobs:
+  sync:
+    name: Sync Gemini Pricing from Upstream
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '20'
+
+      - name: Sync Gemini model prices
+        run: node scripts/sync-pricing.mjs
+
+      - name: Check for pricing updates
+        id: git-check
+        run: |
+          if git diff --quiet runtime/pricing.json; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "Gemini pricing table is up to date."
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "Gemini pricing updates detected."
+          fi
+
+      - name: Run unit tests on updated pricing
+        if: steps.git-check.outputs.changed == 'true'
+        run: npm test
+
+      - name: Create or update pull request
+        if: steps.git-check.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          BRANCH_NAME="chore/sync-gemini-pricing-$(date +%Y%m%d)"
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          git checkout -b "$BRANCH_NAME"
+          git add runtime/pricing.json
+          git commit -m "chore(pricing): sync latest Gemini model prices from upstream"
+          git push -u origin "$BRANCH_NAME" --force
+
+          EXISTING_PR=$(gh pr list --head "$BRANCH_NAME" --json number --jq '.[0].number')
+          if [ -n "$EXISTING_PR" ]; then
+            echo "PR #$EXISTING_PR already exists for $BRANCH_NAME."
+          else
+            gh pr create \
+              --title "chore(pricing): sync Gemini model prices from upstream registry" \
+              --body "$(printf '%s\n' \
+                '## Summary' \
+                'Automated daily synchronization of Gemini (`gemini-*`) model pricing from LiteLLM upstream registry.' \
+                '' \
+                '## Verification' \
+                '- `npm test` passed on updated `runtime/pricing.json`.')" \
+              --base main \
+              --head "$BRANCH_NAME"
+          fi

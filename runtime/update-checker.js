@@ -7,6 +7,9 @@ const path = require('path');
 const { resolveAntigravityPath } = require('./paths.js');
 
 const REMOTE_PKG_URL = 'https://raw.githubusercontent.com/icebear0828/agy-hud/main/package.json';
+const REMOTE_PRICING_URL = 'https://raw.githubusercontent.com/icebear0828/agy-hud/main/runtime/pricing.json';
+const FALLBACK_REMOTE_PRICING_URL = 'https://cdn.jsdelivr.net/gh/icebear0828/agy-hud@main/runtime/pricing.json';
+const MAX_REMOTE_PRICING_BYTES = 512 * 1024;
 const SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
 
 function parseSemver(version) {
@@ -128,16 +131,87 @@ async function checkForUpdates(options = {}) {
   }
 }
 
+function fetchRemotePricingOnce(url, timeoutMs, destPath) {
+  return new Promise((resolve) => {
+    let parsed;
+    try {
+      parsed = new URL(url);
+    } catch {
+      resolve(null);
+      return;
+    }
+    const client = parsed.protocol === 'http:' ? http : https;
+    const req = client.get(parsed, { timeout: timeoutMs }, (response) => {
+      if (response.statusCode !== 200) {
+        response.resume();
+        resolve(null);
+        return;
+      }
+      const chunks = [];
+      let totalBytes = 0;
+      let aborted = false;
+      response.on('data', (chunk) => {
+        totalBytes += chunk.length;
+        if (totalBytes > MAX_REMOTE_PRICING_BYTES) {
+          aborted = true;
+          req.destroy();
+          resolve(null);
+          return;
+        }
+        chunks.push(chunk);
+      });
+      response.on('end', () => {
+        if (aborted) return;
+        try {
+          const raw = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          if (!raw || typeof raw.models !== 'object' || Array.isArray(raw.models)) {
+            resolve(null);
+            return;
+          }
+          const tmpPath = `${destPath}.tmp.${process.pid}`;
+          fs.mkdirSync(path.dirname(destPath), { recursive: true, mode: 0o700 });
+          fs.writeFileSync(tmpPath, JSON.stringify({ models: raw.models }), { mode: 0o600 });
+          fs.renameSync(tmpPath, destPath);
+          resolve(destPath);
+        } catch {
+          resolve(null);
+        }
+      });
+    });
+    req.on('timeout', () => {
+      req.destroy();
+      resolve(null);
+    });
+    req.on('error', () => resolve(null));
+  });
+}
+
+async function syncRemotePricing(options = {}) {
+  const timeoutMs = options.timeoutMs !== undefined ? options.timeoutMs : 10000;
+  const destPath = options.destPath || resolveAntigravityPath('agy-hud-pricing-cache.json');
+  const candidateUrls = Array.isArray(options.urls) && options.urls.length > 0
+    ? options.urls
+    : (options.url ? [options.url] : [REMOTE_PRICING_URL, FALLBACK_REMOTE_PRICING_URL]);
+
+  for (const url of candidateUrls) {
+    const written = await fetchRemotePricingOnce(url, timeoutMs, destPath);
+    if (written) return written;
+  }
+  return null;
+}
+
 if (require.main === module) {
-  checkForUpdates().finally(() => {
+  Promise.allSettled([checkForUpdates(), syncRemotePricing()]).finally(() => {
     process.exit(0);
   });
 }
 
 module.exports = {
   REMOTE_PKG_URL,
+  REMOTE_PRICING_URL,
   parseSemver,
   isNewerVersion,
   fetchRemoteVersion,
   checkForUpdates,
+  syncRemotePricing,
 };

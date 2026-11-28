@@ -22,6 +22,7 @@ test('removeExtraFiles removes runtime caches, update status, capacity ledger, l
     const tokenFile = path.join(tmp, 'agy-hud-token.json');
     const cacheFile = path.join(tmp, 'agy-hud-quota-cache.json');
     const updateStatusFile = path.join(tmp, 'agy-hud-update-status.json');
+    const pricingCacheFile = path.join(tmp, 'agy-hud-pricing-cache.json');
     const quotaCapacityFile = path.join(tmp, 'quota-capacity.json');
     const refreshLockFile = path.join(tmp, 'agy-hud-refresh.lock');
     const globalConfigFile = path.join(tmp, 'agy-hud.config.json');
@@ -35,6 +36,7 @@ test('removeExtraFiles removes runtime caches, update status, capacity ledger, l
     fs.writeFileSync(tokenFile, '{}');
     fs.writeFileSync(cacheFile, '{}');
     fs.writeFileSync(updateStatusFile, '{}');
+    fs.writeFileSync(pricingCacheFile, '{"models":{}}');
     fs.writeFileSync(quotaCapacityFile, '{}');
     fs.writeFileSync(refreshLockFile, '12345');
     fs.writeFileSync(globalConfigFile, '{}');
@@ -53,6 +55,7 @@ test('removeExtraFiles removes runtime caches, update status, capacity ledger, l
       tokenFile,
       cacheFile,
       updateStatusFile,
+      pricingCacheFile,
       quotaCapacityFile,
       refreshLockFile,
       globalConfigFile,

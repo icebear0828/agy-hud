@@ -20,6 +20,7 @@ import {
   MIN_DELTA_Q_WEEKLY,
   WRITE_THROTTLE_MS,
 } from '../../runtime/quota-capacity.js';
+import { getModelPricing } from '../../runtime/cost.js';
 
 function makeTmpDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hud-qcap-'));
@@ -83,15 +84,18 @@ describe('quota-capacity / helpers & bucket resolution', () => {
     assert.equal(resolveQuotaBucket(''), null);
   });
 
-  test('resolveModelPricingKey identifies families including argon and gpt', () => {
+  test('resolveModelPricingKey identifies canonical Gemini entries from pricing.json plus Claude/GPT families', () => {
     assert.equal(resolveModelPricingKey('claude-opus-4-6'), 'opus');
     assert.equal(resolveModelPricingKey('Claude Sonnet 4.6'), 'sonnet');
     assert.equal(resolveModelPricingKey('claude-haiku-4'), 'haiku');
-    assert.equal(resolveModelPricingKey('gemini-4-argon'), 'argon');
-    assert.equal(resolveModelPricingKey('Gemini 4 Carbon (High)'), 'carbon');
-    assert.equal(resolveModelPricingKey('gemini-4-carbon-high'), 'carbon');
-    assert.equal(resolveModelPricingKey('gemini-3.1-pro-high'), 'pro');
-    assert.equal(resolveModelPricingKey('gemini-3.5-flash-low'), 'flash');
+    assert.equal(resolveModelPricingKey('gemini-4-argon'), 'gemini-4-argon');
+    assert.equal(resolveModelPricingKey('Gemini 4 Carbon (High)'), 'gemini-4-carbon');
+    assert.equal(resolveModelPricingKey('gemini-4-carbon-high'), 'gemini-4-carbon');
+    assert.equal(resolveModelPricingKey('Gemini 4 Neon (XHigh)'), 'gemini-4-neon');
+    assert.equal(resolveModelPricingKey('Gemini 4 Hydrogen (XHigh)'), 'gemini-4-hydrogen');
+    assert.equal(resolveModelPricingKey('gemini-3.1-pro-high'), 'gemini-3.1-pro');
+    assert.equal(resolveModelPricingKey('gemini-3.5-flash-low'), 'gemini-3.5-flash');
+    assert.equal(resolveModelPricingKey('gemini-3.8-flash-tiered'), 'gemini-3.8-flash');
     assert.equal(resolveModelPricingKey('gpt-4o'), 'gpt4');
     assert.equal(resolveModelPricingKey('gpt-oss-120b-medium'), 'gpt');
     assert.equal(resolveModelPricingKey('unknown-model'), 'default');
@@ -226,14 +230,14 @@ describe('quota-capacity / core math & model switching', () => {
     }
   });
 
-  test('shared-bucket model switch: Flash -> Pro scales capacity by ~16.67x (exact 50/3)', () => {
+  test('shared-bucket model switch: Gemini 3.8 Flash -> Gemini 3.1 Pro scales capacity by upstream pricing ratio', () => {
     const dir = makeTmpDir();
     try {
       const t0 = 1_700_000_000_000;
       const state = { accountKey: 'acct-1', sessionStartedAt: t0 };
 
       getQuotaCapacityEstimates(
-        { session_id: 's1', model: { id: 'gemini-3.5-flash-high' }, context_window: { total_input_tokens: 0, total_output_tokens: 0 } },
+        { session_id: 's1', model: { id: 'gemini-3.8-flash-tiered' }, context_window: { total_input_tokens: 0, total_output_tokens: 0 } },
         state,
         makeQuotaData(t0, { google5h: 1.0 }),
         {},
@@ -243,7 +247,7 @@ describe('quota-capacity / core math & model switching', () => {
       const flashEst = getQuotaCapacityEstimates(
         {
           session_id: 's1',
-          model: { id: 'gemini-3.5-flash-high', display_name: 'Gemini 3.5 Flash (High)' },
+          model: { id: 'gemini-3.8-flash-tiered', display_name: 'Gemini 3.8 Flash (High)' },
           context_window: { total_input_tokens: 400_000, total_output_tokens: 100_000, current_usage: { cache_read_input_tokens: 300_000 } },
         },
         state,
@@ -264,10 +268,14 @@ describe('quota-capacity / core math & model switching', () => {
         { rootDir: () => dir, now: () => t0 + 10_000 }
       );
 
+      const flashRate = getModelPricing('Gemini 3.8 Flash (High)');
+      const proRate = getModelPricing('Gemini 3.1 Pro (High)');
+      const flashBurnUsd = 0.1 * flashRate.input + 0.1 * flashRate.output + 0.3 * flashRate.cacheRead;
+      const proBurnUsd = 0.1 * proRate.input + 0.1 * proRate.output + 0.3 * proRate.cacheRead;
+
       assert.equal(flashEst.fiveHour.totalTokens, 10_000_000);
-      const ratio = flashEst.fiveHour.totalTokens / proEst.fiveHour.totalTokens;
-      assert.ok(Math.abs(ratio - (50 / 3)) < 0.01, `expected ratio ~16.67, got ${ratio}`);
-      assert.equal(proEst.fiveHour.totalTokens, 600_000);
+      assert.ok(proEst.fiveHour.totalTokens < flashEst.fiveHour.totalTokens / 2.5);
+      assert.equal(proEst.fiveHour.totalTokens, Math.round(10_000_000 * (flashBurnUsd / proBurnUsd)));
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -854,7 +862,7 @@ describe('quota-capacity / multi-session, resumed-session, regression, multi-acc
     assert.equal(est.totalTokens, null);
   });
 
-  test('Gemini 4 Carbon (High) shares google bucket at flagship rate, strips (High) label, and scales 16.67x on switch to Flash', () => {
+  test('Gemini 4 Carbon, Neon, and Hydrogen scale accurately using upstream Gemini pricing (Neon = 2/3 of Carbon, Hydrogen = 4/3 of Carbon)', () => {
     const dir = makeTmpDir();
     try {
       const t0 = 1_700_000_000_000;
@@ -868,51 +876,52 @@ describe('quota-capacity / multi-session, resumed-session, regression, multi-acc
         { rootDir: () => dir, now: () => t0 }
       );
 
-      // Burn 500k tokens on Carbon (High) -> 5% drop -> Carbon total = 10M
+      // Burn 600k tokens on Carbon ($2/$10/$0.10) -> 6% drop -> Carbon total = 10M
       const carbonEst = getQuotaCapacityEstimates(
         {
           session_id: 's1',
           model: { id: 'gemini-4-carbon-high', display_name: 'Gemini 4 Carbon (High)' },
-          context_window: { total_input_tokens: 400_000, total_output_tokens: 100_000, current_usage: { cache_read_input_tokens: 300_000 } },
+          context_window: { total_input_tokens: 480_000, total_output_tokens: 120_000, current_usage: { cache_read_input_tokens: 360_000 } },
         },
         state,
-        makeQuotaData(t0, { google5h: 0.95 }),
+        makeQuotaData(t0, { google5h: 0.94 }),
         {},
         { rootDir: () => dir, now: () => t0 + 5_000 }
       );
       assert.equal(carbonEst.bucket, 'google');
-      assert.equal(carbonEst.modelKey, 'carbon');
+      assert.equal(carbonEst.modelKey, 'gemini-4-carbon');
       assert.equal(carbonEst.modelName, 'Gemini 4 Carbon');
       assert.equal(carbonEst.fiveHour.totalTokens, 10_000_000);
 
-      // Switch to Pro (same flagship 1.25/5.00/0.3125 rate, same window aggregate mix) -> 10M (no 16.7x crash!)
-      const proEst = getQuotaCapacityEstimates(
+      // Switch to Neon ($3/$15/$0.15 = exact 1.5x Carbon) -> total scales to 2/3 (6,666,667), NOT 15x higher!
+      const neonEst = getQuotaCapacityEstimates(
         {
           session_id: 's2',
-          model: { id: 'gemini-3.1-pro-high', display_name: 'Gemini 3.1 Pro (High)' },
+          model: { id: 'gemini-4-neon-xhigh', display_name: 'Gemini 4 Neon (XHigh)' },
           context_window: { total_input_tokens: 0, total_output_tokens: 0 },
         },
         { accountKey: 'acct-carbon', sessionStartedAt: t0 + 10_000 },
-        makeQuotaData(t0, { google5h: 0.95 }),
+        makeQuotaData(t0, { google5h: 0.94 }),
         {},
         { rootDir: () => dir, now: () => t0 + 10_000 }
       );
-      assert.equal(proEst.fiveHour.totalTokens, 10_000_000);
+      assert.equal(neonEst.modelName, 'Gemini 4 Neon');
+      assert.equal(neonEst.fiveHour.totalTokens, Math.round(10_000_000 / 1.5));
 
-      // Switch to Flash (16.67x cheaper per token) -> scales UP by 50/3 to ~166.67M!
-      const flashEst = getQuotaCapacityEstimates(
+      // Switch to Hydrogen ($1.5/$7.5/$0.075 = exact 0.75x Carbon) -> total scales to 4/3 (13,333,333)
+      const hydrogenEst = getQuotaCapacityEstimates(
         {
           session_id: 's3',
-          model: { id: 'gemini-3.5-flash-high', display_name: 'Gemini 3.5 Flash (High)' },
+          model: { id: 'gemini-4-hydrogen-xhigh', display_name: 'Gemini 4 Hydrogen (XHigh)' },
           context_window: { total_input_tokens: 0, total_output_tokens: 0 },
         },
         { accountKey: 'acct-carbon', sessionStartedAt: t0 + 15_000 },
-        makeQuotaData(t0, { google5h: 0.95 }),
+        makeQuotaData(t0, { google5h: 0.94 }),
         {},
         { rootDir: () => dir, now: () => t0 + 15_000 }
       );
-      const ratio = flashEst.fiveHour.totalTokens / carbonEst.fiveHour.totalTokens;
-      assert.ok(Math.abs(ratio - (50 / 3)) < 0.01, `expected Flash/Carbon ratio ~16.67, got ${ratio}`);
+      assert.equal(hydrogenEst.modelName, 'Gemini 4 Hydrogen');
+      assert.equal(hydrogenEst.fiveHour.totalTokens, Math.round(10_000_000 / 0.75));
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

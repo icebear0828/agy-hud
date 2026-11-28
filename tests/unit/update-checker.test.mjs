@@ -12,6 +12,7 @@ const {
   isNewerVersion,
   fetchRemoteVersion,
   checkForUpdates,
+  syncRemotePricing,
 } = require('../../runtime/update-checker.js');
 
 test('isNewerVersion compares semver correctly and rejects downgrades and invalid versions', () => {
@@ -133,6 +134,60 @@ test('checkForUpdates writes semver-verified status and preserves lastCheck on e
     const saved = JSON.parse(fs.readFileSync(statusFile, 'utf8'));
     assert.equal(typeof saved.lastCheck, 'number');
   } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('syncRemotePricing writes valid remote models cache atomically and ignores invalid/non-200 payloads', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hud-pricing-sync-'));
+  const destPath = path.join(tmp, 'agy-hud-pricing-cache.json');
+  let mode = 'ok';
+
+  const server = http.createServer((req, res) => {
+    if (mode === 'ok') {
+      res.statusCode = 200;
+      res.end(JSON.stringify({
+        models: {
+          'gemini-4-neon': { input: 3, output: 15, cacheRead: 0.15 },
+        },
+        extraIgnored: true,
+      }));
+      return;
+    }
+    if (mode === 'invalid') {
+      res.statusCode = 200;
+      res.end(JSON.stringify({ models: ['not-an-object'] }));
+      return;
+    }
+    res.statusCode = 502;
+    res.end('bad gateway');
+  });
+
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const url = `http://127.0.0.1:${port}/runtime/pricing.json`;
+
+  try {
+    const written = await syncRemotePricing({ url, destPath, timeoutMs: 2000 });
+    assert.equal(written, destPath);
+    const cached = JSON.parse(fs.readFileSync(destPath, 'utf8'));
+    assert.deepEqual(cached, {
+      models: {
+        'gemini-4-neon': { input: 3, output: 15, cacheRead: 0.15 },
+      },
+    });
+
+    mode = 'invalid';
+    const invalidRes = await syncRemotePricing({ url, destPath, timeoutMs: 2000 });
+    assert.equal(invalidRes, null);
+    // Existing valid cache must remain intact
+    assert.equal(JSON.parse(fs.readFileSync(destPath, 'utf8')).models['gemini-4-neon'].input, 3);
+
+    mode = 'error';
+    const errRes = await syncRemotePricing({ url, destPath, timeoutMs: 2000 });
+    assert.equal(errRes, null);
+  } finally {
+    await new Promise(resolve => server.close(resolve));
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

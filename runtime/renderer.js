@@ -373,6 +373,7 @@ function renderHUD(state, agyData, config, quotaData, tierName, updateInfo) {
         let family = '';
         if (s.includes('argon')) family = 'argon';
         else if (s.includes('carbon')) family = 'carbon';
+        else if (s.includes('neon')) family = 'neon';
         else if (s.includes('hydrogen')) family = 'hydrogen';
         else if (s.includes('flash')) family = 'flash';
         else if (s.includes('pro')) family = 'pro';
