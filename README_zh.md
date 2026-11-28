@@ -14,35 +14,36 @@
 
 ## 显示效果
 
-agy-hud 支持两种额度（Quota）显示模式：**Table 模式**（默认）与 **Compact（紧凑）模式**（按 Provider 分组的迷你进度条）。
+agy-hud 支持三种额度（Quota）显示模式：**Table 模式**（默认）、**Compact（紧凑）模式**（内联额度 + 按 Provider 分组迷你条）与 **Models 模式**（单模型双列对比）。
 
 ### Table 模式（默认）
-按 Provider 汇聚 2 行 2 列展示配额周期（Google 5h/week 与 Claude 5h/week），清晰紧凑且与会员额度完全对应。
+按 Provider 汇聚 2×2 展示配额周期（`Google 5h/week` 与 `Claude 5h/week`，存在独立池时自动追加 `Argon` 行），并在底部基于实测消耗率反推当前模型的 **5h 与周配额可用/总容量（`≈ Est`）**，切换模型时自动按单价倍率换算。
 
 ```
-diangelosabri@gmail.com │ agy-hud │ ⎇ main │ Gemini 3.7 Flash(M) │ Google AI Pro
-⚿ Tokens 172.3k (in: 2.8k, out: 35.3k, cache: 134.3k) │ ⛁ 129.2k/1M [█░░░░░░░░░] 12%
+icebear2451@gmail.com │ agy-hud │ ⎇ main │ Gemini 4 Carbon(H) │ Google AI Ultra │ Today $1.43 | Week $3.17
+⚿ Tokens 172.3k (in: 2.8k, out: 35.3k, cache: 134.3k) │ cache 98.0% (134.3k/137.1k) │ ⛁ 137.1k/1M [█░░░░░░░░░] 14%
 1 MEMORY.md │ 1 hooks
-  ─────────────────────────────────────────────────────────────────────────────────
-  Google 5h   [█████░]  87% ~22m   │ Claude 5h   [██████] 100% ~4h59m
-  Google week [████░░]  74% ~4d3h  │ Claude week [██████] 100% ~6d23h
+  ───────────────────────────────────────────────────────────────────
+  Google 5h   [█████░]  90% ~2h35m │ Claude 5h   [██████] 100% ~4h59m
+  Google week [███░░░]  52% ~4d9h  │ Claude week [██████] 100% ~4d0h
+  ≈ Est (Gemini 4 Carbon): 5h ~15.5M/17.2M tok │ week ~51M/97.5M tok
 ```
 
 ### Compact（紧凑）模式
-极度节省空间，将当前正在使用的模型额度百分比及重置倒计时直接嵌入到第 2 行末尾，同时在下方展示按 Provider 分组的极简迷你条。
+极度节省空间，将当前模型的最紧配额百分比、重置倒计时及估算可用/总 Token 容量直接嵌入第 2 行末尾，并在下方展示按家族去重的迷你进度条。
 
 ```
-⎇ main │ Claude Sonnet 4.6 │ Pro
-⚿ 138.4M ↑6k ↓202k ⟳138.2M │ ⛁ 138.2M/1M [████░░░░░░] 40% │ ⚡42 ✓3 │ Quota: 100% ~5h
-1 GEMINI.md │ 4 rules │ 1 MCPs │ 5 hooks
-Anthropic: Son███ Opus█░░ │ Google: Flash███ Pro███ │ OpenAI: GPT█░░
+icebear2451@gmail.com │ agy-hud │ ⎇ main │ Gemini 4 Carbon(H) │ Google AI Ultra
+⚿ Tokens 172.3k │ ⛁ 137.1k/1M [█░░░░░░░░░] 14% │ Quota: 52% ~4d9h (~51M/97.5M)
+1 MEMORY.md │ 1 hooks
+Anthropic: Opus███ Sonnet███ │ OpenAI: GPT███ │ Google: Flash██░
 ```
 
 ### 布局结构说明
-- **第一行**（身份层）：已解析的用户名/登录邮箱（若启用）、Git 分支、当前模型、套餐 Tier。
-- **第二行**（资源层）：Token 用量（↑输入 ↓输出 ⟳缓存——缓存为零时自动隐藏）、上下文窗口进度条及百分比、步骤/任务计数。Compact 模式下额外显示当前模型额度。
-- **第三行**（元数据层）：项目 Memory 文件、Rules、MCP、Hooks——**只显示非零项**；全部为零时整行省略。
-- **额度行**：账号内各模型的剩余额度比例（与 `/usage` 保持完全一致）及重置倒计时。≥24h 自动使用天单位（如 `~6d4h`），≥10h 省略分钟（如 `~12h`）。
+- **第一行**（身份与费用层）：当前活跃登录邮箱/用户名、工作目录、Git 分支、模型缩写名（如 `Gemini 4 Carbon(H)`、`Sonnet 5.5(H)`）、套餐等级，以及可选的按轮增量等效 API 费用（`Cost` / `Today` / `Week`）与生成速率。
+- **第二行**（资源层）：会话累计 Token 明细（`in`、`out`、`cache`——缓存为零时自动隐藏）、可选的单轮缓存命中率徽章、上下文窗口进度条；Compact 模式下附带当前模型紧约束配额与估算剩余容量。
+- **第三行**（元数据层）：项目记忆文件（`AGENTS.md` / `GEMINI.md` / `CLAUDE.md` / `MEMORY.md`）、Rules、MCP、Hooks——**只显示非零项**；全部为零时整行省略。
+- **额度与容量估算行**：真实 5h / 周剩余配额百分比及重置倒计时（`~2h35m`、`~4d9h`），以及 `≈ Est` 当前模型剩余/总可用 Token 反推估算（带 `*` 表示本周期掉点未满 2% 时沿用的上一周期先验值）。
 
 ---
 
@@ -74,9 +75,37 @@ powershell -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.c
 
 **幂等性**——任何时候重跑同一命令都能修复配置偏移、更新版本或清空旧版残留。
 
-### 为什么不只跑 `agy plugin install`？
+### 为什么单跑 `agy plugin install` 不够？
 
-`agy plugin install` 只下载并注册**声明式**插件标记文件（`plugin.json`），它不会执行任何 JS 代码，也不会修改您的 `settings.json`。而 HUD 的 statusLine 命令和渲染运行时需要进行额外配置，`install.sh` 将这两部分原子化地同步完成。
+`agy plugin install https://github.com/icebear0828/agy-hud.git` 只会把仓库克隆到 `~/.gemini/config/plugins/agy-hud` 并注册声明式内容（`plugin.json` 与 `hud-config` skill），**`agy` 在安装插件时不会执行任何 JS 代码，也不会修改 `~/.gemini/antigravity-cli/settings.json` 中的 `statusLine.command`**。`install.sh` 会把这两步原子化一次做完。
+
+### 两步原生安装（无需访问 `raw.githubusercontent.com`）
+
+由于 `agy plugin install` 已经把完整仓库克隆到了本地 `~/.gemini/config/plugins/agy-hud`，当网络访问 `raw.githubusercontent.com` 不稳定时，可以直接执行本地克隆目录里的 `bootstrap.js`：
+
+**macOS / Linux**：
+```bash
+agy plugin uninstall agy-hud 2>/dev/null || true
+agy plugin install https://github.com/icebear0828/agy-hud.git
+node ~/.gemini/config/plugins/agy-hud/scripts/bootstrap.js
+```
+
+**Windows PowerShell**：
+```powershell
+agy plugin uninstall agy-hud 2>$null
+agy plugin install https://github.com/icebear0828/agy-hud.git
+node "$env:USERPROFILE\.gemini\config\plugins\agy-hud\scripts\bootstrap.js"
+```
+
+### 交互式配置向导与自更新
+
+```bash
+# 启动终端交互式配置向导（切换主题、模式、费用/容量显示、语言等）
+node ~/.gemini/antigravity-cli/agy-hud-runtime/runtime/bin/agy-hud.js --config
+
+# 原地拉取最新版本并更新 runtime
+node ~/.gemini/antigravity-cli/agy-hud-runtime/runtime/bin/agy-hud.js --update
+```
 
 ### Fork 镜像/自建仓库安装
 
@@ -92,32 +121,6 @@ AGY_HUD_REPO_URL=https://github.com/your-fork/agy-hud.git \
 $env:AGY_HUD_REPO_RAW = 'https://raw.githubusercontent.com/your-fork/agy-hud/main'
 $env:AGY_HUD_REPO_URL = 'https://github.com/your-fork/agy-hud.git'
 irm "$env:AGY_HUD_REPO_RAW/scripts/install.ps1" | iex
-```
-
-### 手动安装（高级用户）
-
-如果您希望分步手动运行：
-
-**macOS / Linux**：
-```bash
-agy plugin install https://github.com/icebear0828/agy-hud.git
-bash <(curl -fsSL https://raw.githubusercontent.com/icebear0828/agy-hud/main/scripts/bootstrap.sh)
-```
-
-**Windows PowerShell**：
-```powershell
-agy plugin install https://github.com/icebear0828/agy-hud.git
-$t = Join-Path $env:TEMP "agy-hud-bootstrap.js"
-Invoke-WebRequest -Uri https://raw.githubusercontent.com/icebear0828/agy-hud/main/scripts/bootstrap.js -OutFile $t -UseBasicParsing
-node $t; Remove-Item $t
-```
-
-**Windows CMD**：
-```cmd
-agy plugin install https://github.com/icebear0828/agy-hud.git
-powershell -Command "Invoke-WebRequest -Uri https://raw.githubusercontent.com/icebear0828/agy-hud/main/scripts/bootstrap.js -OutFile %TEMP%\agy-hud-bootstrap.js -UseBasicParsing"
-node %TEMP%\agy-hud-bootstrap.js
-del %TEMP%\agy-hud-bootstrap.js
 ```
 
 ---
@@ -188,7 +191,9 @@ powershell -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.c
 
 ## 配置（可选）
 
-您可以选择在工作区根目录下创建 `agy-hud.config.json` 来覆盖默认设置。如果不创建，HUD 默认将读取已下载运行时中的 `runtime/agy-hud.config.json` 默认配置：
+可以运行 `node ~/.gemini/antigravity-cli/agy-hud-runtime/runtime/bin/agy-hud.js --config` 打开终端交互向导、在 `agy` 对话中直接让 Agent 帮你配置（内置 `hud-config` skill），或手动编辑配置文件：
+- **全局持久化配置**（升级不丢失）：`~/.gemini/antigravity-cli/agy-hud.config.json`
+- **项目级局部覆盖**：`./agy-hud.config.json`
 
 ```json
 {
@@ -204,8 +209,15 @@ powershell -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.c
     "showBreadcrumbs": true,
     "showGitBranch": true,
     "showCurrentDir": true,
-    "showUsername": false,
+    "showUsername": true,
     "username": "",
+    "showQuotaCapacity": true,
+    "showTurnCacheHitRate": false,
+    "showImageQuota": false,
+    "showSpeed": false,
+    "showCost": false,
+    "showDailyCost": false,
+    "showWeeklyCost": false,
     "breadcrumbCount": 3,
     "useNerdFonts": false,
     "columnWidth": 40
@@ -221,21 +233,24 @@ powershell -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.c
 ### 配置项说明
 - **`theme`**：定制 HUD 各组件的前景颜色（`primary`、`secondary`、`warning`、`critical`）。支持终端 ANSI 标准色（`green`、`gray`、`yellow`、`red`、`blue`、`magenta`、`cyan`）。
 - **`display`**：
-  - `quotaStyle`：额度显示样式，可选值为 `"table"`（默认，多列对齐表格模式）或 `"compact"`（紧凑模式，嵌入单模型额度并按 Provider 分组展示迷你进度条）。
-  - `showTokenBar`：是否展示 Token 用量行。
-  - `showBreadcrumbs`：是否展示工作区文件导航（Breadcrumbs）。
-  - `showGitBranch`：是否在 HUD 中显示当前 Git 分支。
-  - `showCurrentDir`：是否在 HUD 中显示当前工作目录的文件夹名称。
-  - `showUsername`：是否在 HUD 第一行显示用户名/登录邮箱。
-  - `username`：自定义显示用户名以覆盖系统用户名或登录邮箱。
-  - `showSpeed`：是否显示 Token 输出生成速率（`输出: X tok/s`）。
-  - `showCost`：是否显示当前会话费用（`费用 $X`）。
-  - `showDailyCost`：是否显示今日累计费用（`今日 $X`）。
-  - `showWeeklyCost`：是否显示本周累计费用（`本周 $X`）。
-  - `breadcrumbCount`：导航栏中最多展示的文件项数。
-  - `useNerdFonts`：开启后（设为 `true`），将使用 [Nerd Fonts](https://www.nerdfonts.com/) 的高保真开发者图标，体验更佳。
-  - `columnWidth`：Table 模式下每一列的最大宽度（默认为 `40`）。
-- **`thresholds`**：资源使用占比警戒线阈值（`0.0` 到 `1.0`），分别对应黄色的警告和红色的紧急状态。
+  - `quotaStyle`：额度显示样式，可选 `"table"`（默认 2×2 Provider 表格）、`"compact"`（内联单模型额度 + 迷你进度条）或 `"models"`（单模型双列对齐）。
+  - `showTokenBar`：是否展示第 2 行 Token 用量明细。
+  - `showBreadcrumbs`：是否展示工作区记忆文件/面包屑。
+  - `showGitBranch`：是否显示当前 Git 分支。
+  - `showCurrentDir`：是否显示当前工作目录名。
+  - `showUsername`：是否在第一行显示活跃账号邮箱/用户名。
+  - `username`：自定义显示名称以覆盖登录邮箱或系统用户名。
+  - `showQuotaCapacity`：是否展示 5h 与周配额 Token 容量反推估算（`≈ Est`，默认开启 `true`）。
+  - `showTurnCacheHitRate`：是否在第 2 行显示单轮 Prompt 缓存命中率徽章。
+  - `showImageQuota`：是否在第 2 行显示生图模型配额进度条。
+  - `showSpeed`：是否显示 Token 输出生成速率（`out: X tok/s`）。
+  - `showCost`：是否显示当前会话按轮增量等效 API 费用（`Cost $X`）。
+  - `showDailyCost`：是否显示今日累计等效 API 费用（`Today $X`）。
+  - `showWeeklyCost`：是否显示本周累计等效 API 费用（`Week $X`）。
+  - `breadcrumbCount`：面包屑最多展示的项数。
+  - `useNerdFonts`：设为 `true` 时启用 [Nerd Fonts](https://www.nerdfonts.com/) 开发者图标。
+  - `columnWidth`：`"models"` 模式下每列宽度（默认 `40`）。
+- **`thresholds`**：资源使用占比警戒线阈值（`0.0` 到 `1.0`），分别对应黄色警告和红色紧急状态。
 - **`language`**：语言偏好选项（`"auto"`，`"en"`，`"zh"`）。
 
 ---
@@ -246,37 +261,39 @@ powershell -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.c
 agy-hud/
 ├── plugin.json                # {"name":"agy-hud"} — agy 插件标记文件
 ├── gemini-extension.json      # agy 远程安装验证器强制要求
-├── runtime/                   # bootstrap 下载到 ~/.gemini/.../agy-hud-runtime/runtime/
-│   ├── bin/agy-hud.js         # statusLine 入口（stdin JSON → ANSI HUD）
-│   ├── config-wizard.js       # HUD 命令行配置向导（--config）
-│   ├── config.js              # 全局/局部配置文件加载器
-│   ├── cost.js                # 会话费用计算与模型费率表
-│   ├── daily-cost.js          # 今日与本周费用账本持久化与汇总
+├── skills/hud-config/SKILL.md # 内置 HUD 交互式配置 Agent Skill
+├── runtime/                   # bootstrap 安装到 ~/.gemini/.../agy-hud-runtime/runtime/
+│   ├── bin/agy-hud.js         # statusLine 入口（stdin JSON → ANSI HUD、--config、--update）
+│   ├── config-wizard.js       # HUD 终端交互配置向导（--config）
+│   ├── config.js              # 默认/全局/局部配置文件加载与写入器
+│   ├── cost.js                # 模型费率表与按轮增量费用计算
+│   ├── daily-cost.js          # 会话/今日/本周单调增量费用账本
 │   ├── encoding.js            # 控制台编码与 Unicode 检测器
-│   ├── parser.js              # 工作区元数据扫描与 transcript 日志解析
+│   ├── parser.js              # 工作区元数据、transcript 日志与实时 stdin 配额解析
 │   ├── paths.js               # 跨平台路径解析工具集
+│   ├── quota-capacity.js      # 5h 与周配额 Token 容量估算器及 v2 账本
 │   ├── quota.js               # SWR 额度获取主协调器
-│   ├── quota/                 # 额度与身份认证子模块 (PR #62)
-│   │   ├── cache.js           # 原子化 JSON 缓存读写（v3 schema）
-│   │   ├── cloud.js           # 额度与 OIDC 权威用户邮箱 HTTP 客户端
+│   ├── quota/                 # 额度与身份认证子模块
+│   │   ├── cache.js           # 原子化 JSON 缓存读写（v3 schema + stdin 落盘）
+│   │   ├── cloud.js           # 云端配额与 OIDC 权威邮箱 HTTP 客户端
 │   │   ├── models.js          # API 配额标准化与多窗口观察合并
-│   │   └── token.js           # 跨平台 OAuth 访问令牌发现与 C# 读取
+│   │   └── token.js           # macOS Keychain、Windows 凭据管理器、Linux keyring 与文件令牌发现
 │   ├── renderer.js            # HUD 界面排版主协调器
-│   ├── renderer/              # ANSI 终端渲染子模块 (PR #58)
-│   │   ├── format.js          # ANSI 配色、大数进位及重置时长格式化
+│   ├── renderer/              # ANSI 终端渲染子模块
+│   │   ├── format.js          # 配色、模型缩写、大数进位及重置时长格式化
 │   │   ├── lang.js            # 多语言（中文/英文）及本地化诊断支持
-│   │   └── quota-render.js    # 配额进度条与单行双列对齐排版 (PR #61)
+│   │   └── quota-render.js    # Provider 表格、单模型双列、紧凑迷你条与 ≈ Est 行渲染
 │   ├── speed.js               # Token 输出生成速率计算
-│   ├── statusline-installer.js# 向 settings.json 写入 statusLine 命令
+│   ├── statusline-installer.js# 向 settings.json 写入 statusLine 命令及 Windows shim
 │   ├── uninstall.js           # 清理与卸载 HUD 运行时文件
-│   └── update-checker.js      # 检查新版本 Github Release 的微服务
+│   └── update-checker.js      # 后台检查新版本 Release
 ├── scripts/
 │   ├── install.sh             # 一行安装入口 — macOS/Linux
 │   ├── install.ps1            # 一行安装入口 — Windows PowerShell
 │   ├── bootstrap.sh           # 修复用入口（被 install.sh 调用）
 │   ├── bootstrap.js           # 实际下载 + 配置逻辑
 │   ├── configure-utf8.ps1     # 可选：Windows UTF-8 终端配置与 Git 编码助手
-│   ├── verify-display.js      # E2E：安装 + 引导 + 模拟起 PTY agy 并断言 HUD 存在
+│   ├── verify-display.js      # E2E：安装 + 引导 + 起 PTY agy 并断言 HUD 渲染
 │   └── diagnose-auth.js
 ├── tests/unit/                # 模块化单元测试目录 (node --test)
 ├── .github/workflows/e2e.yml  # 跨平台 CI 自动化矩阵
@@ -286,6 +303,8 @@ agy-hud/
 ---
 
 ## 跨平台说明
+
+**macOS Keychain 与 Linux Keyring**：在 macOS 上，`agy` 将 OAuth 凭据存放在登录钥匙串（`service="gemini"`、`account="antigravity"`），HUD 通过 `/usr/bin/security` 直接读取实时令牌并通过 OIDC userinfo 解析当前活跃账号邮箱；在 Linux 上支持读取 D-Bus Secret Service（`keyring`）并维护短效缓存镜像。
 
 **Windows UTF-8 终端助手**：如果您的 Windows 控制台不在 UTF-8 代码页下且您希望获得漂亮的 Unicode 框线/进度条显示，请运行：
 

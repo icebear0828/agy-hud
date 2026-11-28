@@ -14,35 +14,36 @@
 
 ## What it looks like
 
-agy-hud supports two display modes for quota tracking: **Table Mode** (default) and **Compact Mode** (provider-grouped mini bars).
+agy-hud supports three quota display modes: **Table Mode** (default), **Compact Mode** (inline quota + provider-grouped mini bars), and **Models Mode** (per-model 2-column grid).
 
 ### Table Mode (Default)
-Clean 2x2 provider quota overview (Google 5h/week & Claude 5h/week) matching your active subscription.
+2x2 provider quota overview (`Google 5h/week` & `Claude 5h/week`, plus dedicated `Argon` row when present), paired with live **5h & weekly token capacity estimates (`≈ Est`)** calibrated from your actual burn rate and scaled automatically when you switch models.
 
 ```
-diangelosabri@gmail.com │ agy-hud │ ⎇ main │ Gemini 3.7 Flash(M) │ Google AI Pro
-⚿ Tokens 172.3k (in: 2.8k, out: 35.3k, cache: 134.3k) │ ⛁ 129.2k/1M [█░░░░░░░░░] 12%
+icebear2451@gmail.com │ agy-hud │ ⎇ main │ Gemini 4 Carbon(H) │ Google AI Ultra │ Today $1.43 | Week $3.17
+⚿ Tokens 172.3k (in: 2.8k, out: 35.3k, cache: 134.3k) │ cache 98.0% (134.3k/137.1k) │ ⛁ 137.1k/1M [█░░░░░░░░░] 14%
 1 MEMORY.md │ 1 hooks
-  ─────────────────────────────────────────────────────────────────────────────────
-  Google 5h   [█████░]  87% ~22m   │ Claude 5h   [██████] 100% ~4h59m
-  Google week [████░░]  74% ~4d3h  │ Claude week [██████] 100% ~6d23h
+  ───────────────────────────────────────────────────────────────────
+  Google 5h   [█████░]  90% ~2h35m │ Claude 5h   [██████] 100% ~4h59m
+  Google week [███░░░]  52% ~4d9h  │ Claude week [██████] 100% ~4d0h
+  ≈ Est (Gemini 4 Carbon): 5h ~15.5M/17.2M tok │ week ~51M/97.5M tok
 ```
 
 ### Compact Mode
-Highly space-efficient. It embeds the current model's remaining quota directly on line 2, and displays provider-grouped mini progress bars.
+Space-efficient layout that embeds the active model's critical quota window and estimated remaining/total token capacity directly on line 2, with deduplicated provider mini bars below.
 
 ```
-⎇ main │ Claude Sonnet 4.6 │ Pro
-⚿ 138.4M ↑6k ↓202k ⟳138.2M │ ⛁ 138.2M/1M [████░░░░░░] 40% │ ⚡42 ✓3 │ Quota: 100% ~5h
-1 GEMINI.md │ 4 rules │ 1 MCPs │ 5 hooks
-Anthropic: Son███ Opus█░░ │ Google: Flash███ Pro███ │ OpenAI: GPT█░░
+icebear2451@gmail.com │ agy-hud │ ⎇ main │ Gemini 4 Carbon(H) │ Google AI Ultra
+⚿ Tokens 172.3k │ ⛁ 137.1k/1M [█░░░░░░░░░] 14% │ Quota: 52% ~4d9h (~51M/97.5M)
+1 MEMORY.md │ 1 hooks
+Anthropic: Opus███ Sonnet███ │ OpenAI: GPT███ │ Google: Flash██░
 ```
 
 ### Layout breakdown
-- **Line 1** (identity): Resolved username/email (if enabled), Git branch, current model, plan tier.
-- **Line 2** (resources): Compact token breakdown (↑in ↓out ⟳cache — cache hidden when zero), context window bar with percentage, step/task counts. In Compact Mode, also shows current model quota.
-- **Line 3** (metadata): Project memory file, rules, MCPs, hooks — **only non-zero items shown**; entire line omitted when all are zero.
-- **Quota rows**: Account quota by model (matches `/usage` exactly) with reset countdowns. Durations ≥24h show days (e.g. `~6d4h`), ≥10h drop minutes (e.g. `~12h`).
+- **Line 1** (identity & spend): Active account email/username, current directory, Git branch, abbreviated active model (`Gemini 4 Carbon(H)`, `Sonnet 5.5(H)`, etc.), subscription tier, optional incremental API-equivalent spend (`Cost` / `Today` / `Week`), and output speed.
+- **Line 2** (resources): Session token breakdown (`in`, `out`, `cache` — hidden when zero), optional per-turn cache hit rate badge, context window progress bar, and (in Compact Mode) active model binding quota + token capacity estimate.
+- **Line 3** (metadata): Project memory file (`AGENTS.md` / `GEMINI.md` / `CLAUDE.md` / `MEMORY.md`), rules, MCPs, hooks — **only non-zero items shown**; omitted when all are zero.
+- **Quota & capacity rows**: Authoritative 5-hour and weekly quota percentages with reset countdowns (`~2h35m`, `~4d9h`), followed by `≈ Est` remaining/total token capacity for the active model (`*` indicates prior-cycle estimate before ≥2% live drop).
 
 ---
 
@@ -74,9 +75,37 @@ Open a fresh `agy` session — the HUD appears at the bottom of the terminal.
 
 **Idempotent** — re-run the same command anytime to repair drift, upgrade, or clean stale files left by older versions.
 
-### Why not a-single `agy plugin install`?
+### Why not `agy plugin install` alone?
 
-`agy plugin install` only stages the **declarative** plugin marker (`plugin.json`); it never executes JavaScript and never touches `settings.json`. The HUD's statusLine command and renderer runtime are configured separately. `install.sh` does both pieces atomically.
+`agy plugin install https://github.com/icebear0828/agy-hud.git` stages the declarative plugin bundle (`plugin.json` + the `hud-config` skill) under `~/.gemini/config/plugins/agy-hud`, **but `agy` never executes JavaScript during plugin install and never writes `statusLine.command` into `settings.json`**. `install.sh` runs both `agy plugin install` and `bootstrap.js` atomically.
+
+### Two-step native install (no `raw.githubusercontent.com` needed)
+
+Because `agy plugin install` clones the full repository locally into `~/.gemini/config/plugins/agy-hud`, you can run `bootstrap.js` directly from that cloned directory (useful when `raw.githubusercontent.com` is blocked or unstable):
+
+**macOS / Linux**:
+```bash
+agy plugin uninstall agy-hud 2>/dev/null || true
+agy plugin install https://github.com/icebear0828/agy-hud.git
+node ~/.gemini/config/plugins/agy-hud/scripts/bootstrap.js
+```
+
+**Windows PowerShell**:
+```powershell
+agy plugin uninstall agy-hud 2>$null
+agy plugin install https://github.com/icebear0828/agy-hud.git
+node "$env:USERPROFILE\.gemini\config\plugins\agy-hud\scripts\bootstrap.js"
+```
+
+### Updating & Interactive Config Wizard
+
+```bash
+# Launch interactive TUI configuration wizard (theme, mode, toggles, language)
+node ~/.gemini/antigravity-cli/agy-hud-runtime/runtime/bin/agy-hud.js --config
+
+# Self-update runtime in place
+node ~/.gemini/antigravity-cli/agy-hud-runtime/runtime/bin/agy-hud.js --update
+```
 
 ### For forks / mirrors
 
@@ -92,32 +121,6 @@ AGY_HUD_REPO_URL=https://github.com/your-fork/agy-hud.git \
 $env:AGY_HUD_REPO_RAW = 'https://raw.githubusercontent.com/your-fork/agy-hud/main'
 $env:AGY_HUD_REPO_URL = 'https://github.com/your-fork/agy-hud.git'
 irm "$env:AGY_HUD_REPO_RAW/scripts/install.ps1" | iex
-```
-
-### Manual / advanced
-
-If you prefer to run the steps yourself:
-
-**macOS / Linux**:
-```bash
-agy plugin install https://github.com/icebear0828/agy-hud.git
-bash <(curl -fsSL https://raw.githubusercontent.com/icebear0828/agy-hud/main/scripts/bootstrap.sh)
-```
-
-**Windows PowerShell**:
-```powershell
-agy plugin install https://github.com/icebear0828/agy-hud.git
-$t = Join-Path $env:TEMP "agy-hud-bootstrap.js"
-Invoke-WebRequest -Uri https://raw.githubusercontent.com/icebear0828/agy-hud/main/scripts/bootstrap.js -OutFile $t -UseBasicParsing
-node $t; Remove-Item $t
-```
-
-**Windows CMD**:
-```cmd
-agy plugin install https://github.com/icebear0828/agy-hud.git
-powershell -Command "Invoke-WebRequest -Uri https://raw.githubusercontent.com/icebear0828/agy-hud/main/scripts/bootstrap.js -OutFile %TEMP%\agy-hud-bootstrap.js -UseBasicParsing"
-node %TEMP%\agy-hud-bootstrap.js
-del %TEMP%\agy-hud-bootstrap.js
 ```
 
 ---
@@ -188,7 +191,9 @@ This:
 
 ## Configuration
 
-Optional. Create `agy-hud.config.json` at the workspace root to override defaults. Without it the HUD uses `runtime/agy-hud.config.json` from the downloaded runtime:
+Run `node ~/.gemini/antigravity-cli/agy-hud-runtime/runtime/bin/agy-hud.js --config` for an interactive terminal wizard, ask the agent inside `agy` to configure your HUD (via the bundled `hud-config` skill), or edit JSON directly:
+- **Global config** (persists across upgrades): `~/.gemini/antigravity-cli/agy-hud.config.json`
+- **Workspace override**: `./agy-hud.config.json`
 
 ```json
 {
@@ -204,8 +209,15 @@ Optional. Create `agy-hud.config.json` at the workspace root to override default
     "showBreadcrumbs": true,
     "showGitBranch": true,
     "showCurrentDir": true,
-    "showUsername": false,
+    "showUsername": true,
     "username": "",
+    "showQuotaCapacity": true,
+    "showTurnCacheHitRate": false,
+    "showImageQuota": false,
+    "showSpeed": false,
+    "showCost": false,
+    "showDailyCost": false,
+    "showWeeklyCost": false,
     "breadcrumbCount": 3,
     "useNerdFonts": false,
     "columnWidth": 40
@@ -221,22 +233,25 @@ Optional. Create `agy-hud.config.json` at the workspace root to override default
 ### Configuration fields
 - **`theme`**: Map of HUD component colors (`primary`, `secondary`, `warning`, `critical`). Supports standard terminal colors (`green`, `gray`, `yellow`, `red`, `blue`, `magenta`, `cyan`).
 - **`display`**:
-  - `quotaStyle`: `"table"` (default multi-column layout) or `"compact"` (inline quota + provider grouped mini bars).
-  - `showTokenBar`: Whether to display the token bar.
-  - `showBreadcrumbs`: Whether to display workspace file breadcrumbs.
+  - `quotaStyle`: `"table"` (default 2x2 provider layout), `"compact"` (inline quota + provider mini bars), or `"models"` (per-model 2-column grid).
+  - `showTokenBar`: Whether to display the token breakdown on line 2.
+  - `showBreadcrumbs`: Whether to display workspace memory / file breadcrumbs.
   - `showGitBranch`: Whether to display the current Git branch.
   - `showCurrentDir`: Whether to display the base name of the current working directory.
-  - `showUsername`: Whether to display the username/email at the start of the HUD statusline.
-  - `username`: A custom string to override the resolved OS or login username/email.
+  - `showUsername`: Whether to display the active account email/username on line 1.
+  - `username`: Custom label overriding the resolved active account email/username.
+  - `showQuotaCapacity`: Whether to display 5h & weekly token capacity estimates (`≈ Est`, default `true`).
+  - `showTurnCacheHitRate`: Whether to display the per-turn prompt cache hit rate badge on line 2.
+  - `showImageQuota`: Whether to display the image generation model quota bar on line 2.
   - `showSpeed`: Whether to display output token generation speed (`out: X tok/s`).
-  - `showCost`: Whether to display current session cost (`Cost $X`).
-  - `showDailyCost`: Whether to display today's accumulated cost (`Today $X`).
-  - `showWeeklyCost`: Whether to display this week's accumulated cost (`Week $X`).
-  - `breadcrumbCount`: Number of files to show in breadcrumbs.
-  - `useNerdFonts`: Set to `true` to use premium developer icons from [Nerd Fonts](https://www.nerdfonts.com/).
-  - `columnWidth`: Max column width for the quota table layout (defaults to `40`).
-- **`thresholds`**: Threshold values (`0.0` to `1.0`) for displaying quota warning and critical usage colors.
-- **`language`**: Lang preference (`"auto"`, `"en"`, `"zh"`).
+  - `showCost`: Whether to display incremental current-session API-equivalent cost (`Cost $X`).
+  - `showDailyCost`: Whether to display today's accumulated API-equivalent cost (`Today $X`).
+  - `showWeeklyCost`: Whether to display this week's accumulated API-equivalent cost (`Week $X`).
+  - `breadcrumbCount`: Number of items to show in breadcrumbs.
+  - `useNerdFonts`: Set to `true` to use developer glyphs from [Nerd Fonts](https://www.nerdfonts.com/).
+  - `columnWidth`: Column width for `"models"` quota layout (defaults to `40`).
+- **`thresholds`**: Threshold values (`0.0` to `1.0`) for warning and critical usage colors.
+- **`language`**: Language preference (`"auto"`, `"en"`, `"zh"`).
 
 ---
 
@@ -246,30 +261,32 @@ Optional. Create `agy-hud.config.json` at the workspace root to override default
 agy-hud/
 ├── plugin.json                # {"name":"agy-hud"} — agy plugin marker
 ├── gemini-extension.json      # required by agy's remote-install validator
-├── runtime/                   # downloaded by bootstrap to ~/.gemini/.../agy-hud-runtime/runtime/
-│   ├── bin/agy-hud.js         # statusLine entry (stdin JSON → ANSI HUD)
-│   ├── config-wizard.js       # configuration wizard (--config)
-│   ├── config.js              # config loader & writer
-│   ├── cost.js                # session cost calculation & model pricing
-│   ├── daily-cost.js          # daily & weekly cost ledger tracking
+├── skills/hud-config/SKILL.md # bundled agent skill for interactive HUD config
+├── runtime/                   # installed by bootstrap to ~/.gemini/.../agy-hud-runtime/runtime/
+│   ├── bin/agy-hud.js         # statusLine entry (stdin JSON → ANSI HUD, --config, --update)
+│   ├── config-wizard.js       # interactive TUI configuration wizard (--config)
+│   ├── config.js              # bundled + global + workspace config loader & writer
+│   ├── cost.js                # model pricing table & incremental delta cost helpers
+│   ├── daily-cost.js          # monotonic per-turn session/daily/weekly cost ledger
 │   ├── encoding.js            # console encoding & Unicode detector
-│   ├── parser.js              # scans workspace metadata & session transcript
+│   ├── parser.js              # workspace metadata, transcript & live stdin quota parser
 │   ├── paths.js               # cross-platform path resolution helpers
+│   ├── quota-capacity.js      # 5h & weekly token capacity estimator & v2 ledger
 │   ├── quota.js               # SWR quota orchestrator
-│   ├── quota/                 # quota & auth submodules (PR #62)
-│   │   ├── cache.js           # atomic JSON caching (v3 schema)
-│   │   ├── cloud.js           # API HTTP clients ( OIDC userinfo auth email)
-│   │   ├── models.js          # quota normalizer & window merging
-│   │   └── token.js           # cross-platform OAuth token discovery
+│   ├── quota/                 # quota & auth submodules
+│   │   ├── cache.js           # atomic JSON caching (v3 schema + stdin persistence)
+│   │   ├── cloud.js           # cloud quota & OIDC userinfo email HTTP clients
+│   │   ├── models.js          # quota normalizer & multi-window merging
+│   │   └── token.js           # macOS Keychain, Windows CredMan, Linux keyring & file tokens
 │   ├── renderer.js            # HUD layout orchestrator
-│   ├── renderer/              # ANSI rendering submodules (PR #58)
-│   │   ├── format.js          # colors, abbreviator, duration formatting
+│   ├── renderer/              # ANSI rendering submodules
+│   │   ├── format.js          # colors, model abbreviations, token/duration formatting
 │   │   ├── lang.js            # internationalization (zh/en auto-detection)
-│   │   └── quota-render.js    # column bars & single-row columns (PR #61)
+│   │   └── quota-render.js    # provider table, model columns, compact bars & ≈ Est line
 │   ├── speed.js               # token output speed calculation
-│   ├── statusline-installer.js# writes settings.json statusLine settings
+│   ├── statusline-installer.js# writes settings.json statusLine settings & Windows shims
 │   ├── uninstall.js           # cleans and purges runtime files
-│   └── update-checker.js      # checks for new GitHub releases
+│   └── update-checker.js      # background release version checker
 ├── scripts/
 │   ├── install.sh             # one-command installer — macOS/Linux
 │   ├── install.ps1            # one-command installer — Windows PowerShell
@@ -286,6 +303,8 @@ agy-hud/
 ---
 
 ## Cross-platform notes
+
+**macOS Keychain & Linux Keyring**: On macOS, `agy` stores its OAuth credentials in the login Keychain (`service="gemini"`, `account="antigravity"`); `agy-hud` reads live credentials directly via `/usr/bin/security` and resolves the authoritative active account email via OIDC userinfo. On Linux, it supports D-Bus Secret Service (`keyring`) with a short-lived cache mirror.
 
 **Windows UTF-8 helper**: If your terminal is on a non-UTF-8 codepage and you want Unicode bars/borders by default, run:
 
