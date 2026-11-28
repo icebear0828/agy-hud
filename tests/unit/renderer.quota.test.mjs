@@ -475,6 +475,77 @@ describe('renderer / quota lines', () => {
       assert.match(googleLine, /Argon/);
     });
 
+    test('falls back to providerQuota bucket when active model (e.g. Gemini 4 Carbon) is absent from models list', () => {
+      const now = Date.now();
+      const state = { steps: 1, branch: 'main' };
+      const agyData = {
+        context_window: { total_input_tokens: 0, total_output_tokens: 0, used_percentage: 0 },
+        model: { display_name: 'Gemini 4 Carbon (High)', id: 'gemini-4-carbon-high' },
+      };
+      const quotaData = [
+        {
+          id: 'gemini-3.8-flash-tiered',
+          displayName: 'gemini-3.8-flash-tiered',
+          modelProvider: 'MODEL_PROVIDER_GOOGLE',
+          remainingFraction: 0.95,
+          resetTime: new Date(now + 3 * 3600_000).toISOString(),
+          windows: {
+            fiveHour: { remainingFraction: 0.95, resetTime: new Date(now + 3 * 3600_000).toISOString(), observedAt: now },
+          },
+        },
+      ];
+      quotaData.providerQuota = {
+        google: {
+          fiveHour: { remainingFraction: 0.95, resetTime: new Date(now + 3 * 3600_000).toISOString() },
+          weekly: { remainingFraction: 0.53, resetTime: new Date(now + (4 * 86400 + 10 * 3600) * 1000).toISOString() },
+        },
+      };
+
+      const clean = renderHUD(state, agyData, { language: 'en', display: { quotaStyle: 'compact', unicode: false } }, quotaData)
+        .replace(/\x1b\[[0-9;]*m/g, '');
+      assert.match(clean, /Gemini 4 Carbon\(H\)/);
+      assert.match(clean, /Quota: 53% ~4d10h/);
+    });
+
+    test('preserves model fiveHour resetTime in table mode when providerQuota entry omits resetTime', () => {
+      const now = Date.now();
+      const reset5h = new Date(now + (4 * 3600 + 59 * 60) * 1000).toISOString();
+      const quotaData = [
+        {
+          id: 'claude-opus-5-5-high',
+          displayName: 'Claude Opus 5.5 (High)',
+          modelProvider: 'MODEL_PROVIDER_ANTHROPIC',
+          remainingFraction: 1.0,
+          resetTime: reset5h,
+          windows: {
+            fiveHour: { remainingFraction: 1.0, resetTime: reset5h, observedAt: now },
+          },
+        },
+      ];
+      quotaData.providerQuota = {
+        claude: {
+          fiveHour: { remainingFraction: 1.0, resetTime: undefined },
+        },
+      };
+      const clean = renderHUD({ steps: 1, branch: 'main' }, { context_window: { total_input_tokens: 0, total_output_tokens: 0, used_percentage: 0 } }, { display: { unicode: true } }, quotaData)
+        .replace(/\x1b\[[0-9;]*m/g, '');
+      assert.match(clean, /Claude 5h\s+\[[█░]+\]\s+100%\s+~4h59m/);
+    });
+
+    test('renders monotonic Session cost from costTotals.sessionUsd across in-session model switches', () => {
+      const clean = renderHUD(
+        { steps: 2, branch: 'main', costTotals: { todayUsd: 5.2605, weekUsd: 5.2605, sessionUsd: 5.2605 } },
+        {
+          session_id: 's-switch',
+          model: { id: 'gemini-3.8-flash', display_name: 'Gemini 3.8 Flash (High)' },
+          context_window: { total_input_tokens: 200_000, total_output_tokens: 60_000, used_percentage: 20 },
+        },
+        { language: 'en', display: { unicode: false, showCost: true, showDailyCost: true, showWeeklyCost: true } },
+        null
+      ).replace(/\x1b\[[0-9;]*m/g, '');
+      assert.match(clean, /Cost \$5\.26 \| Today \$5\.26 \| Week \$5\.26/);
+    });
+
   });
 
   describe('diagnostics & loading states', () => {

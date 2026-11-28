@@ -15,7 +15,7 @@ const {
   readCacheSnapshot,
   mergeProviderQuota,
 } = require('../quota.js');
-const { hashCacheKey, getTokenHash } = require('../quota/cache.js');
+const { hashCacheKey, getTokenHash, persistStdinProviderQuota } = require('../quota/cache.js');
 const { enrichModelsWithQuotaSummary } = require('../quota/cloud.js');
 const { resolveAntigravityPath } = require('../paths.js');
 
@@ -225,6 +225,7 @@ async function main() {
         if (Array.isArray(effectiveQuotaData)) {
           effectiveQuotaData = enrichModelsWithQuotaSummary(effectiveQuotaData, stdinProviderQuota);
           effectiveQuotaData.providerQuota = mergeProviderQuota(quotaData.providerQuota, stdinProviderQuota);
+          persistStdinProviderQuota(stdinProviderQuota, tok, cacheSnapshot, effectiveQuotaData);
         }
       }
 

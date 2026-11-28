@@ -14,7 +14,7 @@ const {
   modelIncludesCacheInInput,
 } = require('./renderer/format.js');
 
-const LEDGER_VERSION = 1;
+const LEDGER_VERSION = 2;
 const MIN_DELTA_Q_5H = 0.02;
 const MIN_DELTA_Q_WEEKLY = 0.01;
 const MIN_OBSERVED_TOKENS = 1000;
@@ -48,6 +48,7 @@ const FALLBACK_MODEL_PRICING = [
   { key: 'sonnet', pattern: /sonnet/i, input: 3.00,  output: 15.00, cacheRead: 0.30 },
   { key: 'haiku',  pattern: /haiku/i,  input: 0.80,  output: 4.00,  cacheRead: 0.08 },
   { key: 'argon',  pattern: /argon/i,  input: 1.25,  output: 5.00,  cacheRead: 0.3125 },
+  { key: 'carbon', pattern: /carbon/i, input: 1.25,  output: 5.00,  cacheRead: 0.3125 },
   { key: 'pro',    pattern: /pro/i,    input: 1.25,  output: 5.00,  cacheRead: 0.3125 },
   { key: 'flash',  pattern: /flash/i,  input: 0.075, output: 0.30,  cacheRead: 0.01875 },
   { key: 'gpt4',   pattern: /gpt-?4/i, input: 2.50,  output: 10.00, cacheRead: 1.25 },
@@ -587,6 +588,10 @@ function foldObservationIntoLedger(ledger, observation) {
     ? ledger
     : { version: LEDGER_VERSION, accounts: {} };
   let changed = !isObject(ledger) || !isObject(ledger.accounts);
+  if (nextLedger.version !== LEDGER_VERSION) {
+    nextLedger.version = LEDGER_VERSION;
+    changed = true;
+  }
 
   if (pruneAccountAndSessions(nextLedger, now)) {
     changed = true;
@@ -933,10 +938,96 @@ function estimateWindowCapacity(win, priorCapUnits, activeModelKey, sessionToken
   };
 }
 
+function recomputeMapUnits(modelMap) {
+  if (!isObject(modelMap)) return 0;
+  let total = 0;
+  for (const [mKey, counts] of Object.entries(modelMap)) {
+    if (!isObject(counts)) continue;
+    total += computeWeightedUnits({
+      uncachedIn: counts.in,
+      out: counts.out,
+      cache: counts.cache,
+    }, mKey);
+  }
+  return total;
+}
+
+function migrateV1Ledger(raw) {
+  if (!isObject(raw) || raw.version !== 1 || !isObject(raw.accounts)) return raw;
+  raw.version = LEDGER_VERSION;
+
+  for (const account of Object.values(raw.accounts)) {
+    if (!isObject(account)) continue;
+    let hadDefaultModel = false;
+    if (isObject(account.sessions)) {
+      for (const sess of Object.values(account.sessions)) {
+        if (isObject(sess) && sess.modelKey === 'default') {
+          hadDefaultModel = true;
+        }
+      }
+    }
+
+    const googleBucket = account.buckets?.google;
+    if (!isObject(googleBucket)) continue;
+
+    if (isObject(googleBucket.windows)) {
+      for (const winType of ['fiveHour', 'weekly']) {
+        const win = googleBucket.windows[winType];
+        if (!isObject(win)) continue;
+        const hasDefaultObserved = isObject(win.byModel?.default);
+        const hasDefaultPending = isObject(win.pendingByModel?.default);
+        if (!hasDefaultObserved && !hasDefaultPending) continue;
+
+        hadDefaultModel = true;
+        if (hasDefaultObserved) {
+          const def = win.byModel.default;
+          addModelCounts(
+            win.byModel,
+            'carbon',
+            Math.max(0, Number(def.in) || 0),
+            Math.max(0, Number(def.out) || 0),
+            Math.max(0, Number(def.cache) || 0)
+          );
+          delete win.byModel.default;
+        }
+        if (hasDefaultPending) {
+          const pDef = win.pendingByModel.default;
+          addModelCounts(
+            win.pendingByModel,
+            'carbon',
+            Math.max(0, Number(pDef.in) || 0),
+            Math.max(0, Number(pDef.out) || 0),
+            Math.max(0, Number(pDef.cache) || 0)
+          );
+          delete win.pendingByModel.default;
+        }
+
+        const obsUnits = recomputeMapUnits(win.byModel);
+        const pendUnits = recomputeMapUnits(win.pendingByModel);
+        win.observedUnits = obsUnits;
+        win.lastTickUnits = obsUnits;
+        win.liveUnits = obsUnits + pendUnits;
+      }
+    }
+
+    if (hadDefaultModel) {
+      googleBucket.prior = {};
+    }
+  }
+
+  return raw;
+}
+
 function readLedger(ledgerPath) {
   try {
     const raw = JSON.parse(fs.readFileSync(ledgerPath, 'utf8'));
-    if (!isObject(raw) || raw.version !== LEDGER_VERSION || !isObject(raw.accounts)) {
+    if (!isObject(raw) || !isObject(raw.accounts)) {
+      return null;
+    }
+    if (raw.version === 1) {
+      return migrateV1Ledger(raw);
+    }
+    if (raw.version !== LEDGER_VERSION) {
       return null;
     }
     return raw;
@@ -972,7 +1063,7 @@ function writeLedger(ledgerPath, ledger, now) {
 function formatCapacityModelLabel(rawModelName) {
   if (!rawModelName) return '';
   return simplifyModelName(String(rawModelName))
-    .replace(/\((?:Th|H|M|L)\)\s*$/i, '')
+    .replace(/\((?:Th|XH|H|M|L)\)\s*$/i, '')
     .trim();
 }
 

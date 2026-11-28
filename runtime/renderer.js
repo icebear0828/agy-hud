@@ -27,7 +27,7 @@ const { pickCriticalWindow } = require('./quota/models.js');
 const { getSessionCostUsd, formatUsd } = require('./cost.js');
 const { getCostTotals } = require('./daily-cost.js');
 const { getOutputSpeed } = require('./speed.js');
-const { getQuotaCapacityEstimates } = require('./quota-capacity.js');
+const { getQuotaCapacityEstimates, resolveQuotaBucket } = require('./quota-capacity.js');
 
 /**
  * Renders the HUD string for the status line using native ANSI escape codes.
@@ -227,10 +227,12 @@ function renderHUD(state, agyData, config, quotaData, tierName, updateInfo) {
     if (weeklyQ) sevenDayResetAt = weeklyQ.windows.weekly.resetTime;
   }
 
-  const sessionCost = showCost ? getSessionCostUsd(agyData, state, { allowRoutedCost: display.showRoutedCost }) : null;
-  const costTotals = state?.costTotals ?? ((showDailyCost || showWeeklyCost)
+  const costTotals = state?.costTotals ?? ((showCost || showDailyCost || showWeeklyCost)
     ? getCostTotals(agyData, { allowRoutedCost: display.showRoutedCost, sevenDayResetAt }, undefined, state)
     : null);
+  const sessionCost = showCost
+    ? (costTotals?.sessionUsd ?? getSessionCostUsd(agyData, state, { allowRoutedCost: display.showRoutedCost }))
+    : null;
 
   const costSegments = [
     sessionCost !== null ? `${text.costLabel} ${formatUsd(sessionCost)}` : null,
@@ -350,24 +352,28 @@ function renderHUD(state, agyData, config, quotaData, tierName, updateInfo) {
 
   // In compact mode, find current model's quota and append to line 2
   let currentModelQuota = null;
-  if (isCompact && quotaData && quotaData.length > 0) {
+  if (isCompact && quotaData && (quotaData.length > 0 || quotaData.providerQuota)) {
     const rawName = agyData?.model?.display_name || '';
     const modelId = agyData?.model?.id || '';
 
     // 1) Exact / normalized match.
-    currentModelQuota = quotaData.find(q =>
-      (modelId && q.id === modelId) ||
-      q.displayName === rawName ||
-      simplifyModelName(q.displayName) === modelName ||
-      modelNamesMatch(q.displayName, rawName)
-    );
+    if (Array.isArray(quotaData) && quotaData.length > 0) {
+      currentModelQuota = quotaData.find(q =>
+        (modelId && q.id === modelId) ||
+        q.displayName === rawName ||
+        simplifyModelName(q.displayName) === modelName ||
+        modelNamesMatch(q.displayName, rawName)
+      );
+    }
 
     // 2) Family + tier fallback for cross-generation matching.
-    if (!currentModelQuota && (rawName || modelName)) {
+    if (!currentModelQuota && Array.isArray(quotaData) && quotaData.length > 0 && (rawName || modelName)) {
       const extractFamilyAndTier = (name) => {
         const s = String(name).toLowerCase();
         let family = '';
         if (s.includes('argon')) family = 'argon';
+        else if (s.includes('carbon')) family = 'carbon';
+        else if (s.includes('hydrogen')) family = 'hydrogen';
         else if (s.includes('flash')) family = 'flash';
         else if (s.includes('pro')) family = 'pro';
         else if (s.includes('sonnet')) family = 'sonnet';
@@ -392,6 +398,25 @@ function renderHUD(state, agyData, config, quotaData, tierName, updateInfo) {
           const target = extractFamilyAndTier(q.displayName || q.id);
           return target.family === current.family;
         });
+      }
+    }
+
+    // 3) Shared provider-bucket fallback when active model (e.g. Gemini 4 Carbon)
+    // is omitted from fetchAvailableModels but shares providerQuota / bucket models.
+    if (!currentModelQuota && (modelId || rawName)) {
+      const bucket = resolveQuotaBucket({ id: modelId, displayName: rawName });
+      const pBucket = bucket ? quotaData?.providerQuota?.[bucket] : null;
+      if (pBucket && (pBucket.fiveHour || pBucket.weekly)) {
+        const fallbackWin = pBucket.fiveHour || pBucket.weekly;
+        currentModelQuota = {
+          id: modelId || rawName,
+          displayName: rawName || modelId,
+          remainingFraction: fallbackWin.remainingFraction,
+          resetTime: fallbackWin.resetTime || null,
+          windows: pBucket,
+        };
+      } else if (bucket && Array.isArray(quotaData)) {
+        currentModelQuota = quotaData.find(q => q && resolveQuotaBucket(q) === bucket) || null;
       }
     }
   }

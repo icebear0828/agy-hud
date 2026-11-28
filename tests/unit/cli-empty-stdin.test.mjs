@@ -150,3 +150,83 @@ test('downloadToFile follows redirects and rejects non-200 responses cleanly', a
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('CLI persists stdin providerQuota to cache so subsequent quota-less renders do not flash fake 100%', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hud-stdin-persist-'));
+  try {
+    const workspace = path.join(tmp, 'workspace');
+    const dataDir = path.join(tmp, 'data');
+    fs.mkdirSync(workspace, { recursive: true });
+    fs.mkdirSync(dataDir, { recursive: true });
+
+    const accessToken = 'live-test-access-token';
+    const tokenPath = path.join(dataDir, 'antigravity-oauth-token');
+    fs.writeFileSync(tokenPath, JSON.stringify({
+      access_token: accessToken,
+      expiry: new Date(Date.now() + 3600_000).toISOString(),
+    }));
+
+    const cacheKeyHash = crypto.createHash('sha256').update(`sourcePath:${path.resolve(tokenPath)}`).digest('hex');
+    const tokenHash = crypto.createHash('sha256').update(accessToken).digest('hex');
+    const future5h = new Date(Date.now() + 3 * 3600_000).toISOString();
+    const futureWeek = new Date(Date.now() + 5 * 86400_000).toISOString();
+
+    // Prime cache mimicking cloud fetch where retrieveUserQuotaSummary only returned claude weekly
+    const cachePath = path.join(dataDir, 'agy-hud-quota-cache.json');
+    fs.writeFileSync(cachePath, JSON.stringify({
+      version: 3,
+      expiresAt: Date.now() + 120_000,
+      lastRefreshed: Date.now(),
+      cacheKeyHash,
+      tokenHash,
+      tier: 'Google AI Ultra',
+      accountEmail: 'user@example.com',
+      providerQuota: {
+        claude: { weekly: { remainingFraction: 1, resetTime: futureWeek } },
+      },
+      data: [
+        {
+          id: 'gemini-3.8-flash-tiered',
+          displayName: 'gemini-3.8-flash-tiered',
+          modelProvider: 'MODEL_PROVIDER_GOOGLE',
+          remainingFraction: 0.95,
+          resetTime: future5h,
+          window: 'fiveHour',
+          windows: { fiveHour: { remainingFraction: 0.95, resetTime: future5h, observedAt: Date.now() } },
+        },
+      ],
+    }));
+
+    const env = {
+      AGY_HUD_DATA_DIR: dataDir,
+      HOME: tmp,
+      USERPROFILE: tmp,
+    };
+
+    // Render 1: stdin carries authoritative gemini-weekly = 0.53
+    const res1 = await runHud(JSON.stringify({
+      session_id: 's1',
+      workspace: { current_dir: workspace },
+      model: { id: 'gemini-4-carbon-high', display_name: 'Gemini 4 Carbon (High)' },
+      quota: {
+        'gemini-5h': { remaining_fraction: 0.95, reset_time: future5h },
+        'gemini-weekly': { remaining_fraction: 0.53, reset_time: futureWeek },
+      },
+    }), env, workspace);
+    assert.equal(res1.code, 0);
+    assert.match(res1.stdout, /Google week.*53%/);
+
+    // Render 2: model switch / transient tick where stdin omits `quota`
+    const res2 = await runHud(JSON.stringify({
+      session_id: 's1',
+      workspace: { current_dir: workspace },
+      model: { id: 'gemini-3.1-pro-high', display_name: 'Gemini 3.1 Pro (High)' },
+    }), env, workspace);
+    assert.equal(res2.code, 0);
+    const clean2 = res2.stdout.replace(/\x1b\[[0-9;]*m/g, '');
+    assert.match(clean2, /Google week\s+\[[#-]+\]\s+53%/, 'persisted Google weekly 53% must survive quota-less stdin render');
+    assert.doesNotMatch(clean2, /Google week\s+\[[#-]+\]\s+100%/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

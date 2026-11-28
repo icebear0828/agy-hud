@@ -335,6 +335,24 @@ describe('quota / cache', () => {
       assert.equal(merged.claude, undefined, 'expired claude window must be pruned');
     });
 
+    test('mergeProviderQuota preserves valid fallback resetTime when incoming entry omits resetTime', () => {
+      const now = Date.parse('2026-11-28T22:00:00Z');
+      const future5h = '2026-11-29T03:00:00Z';
+      const prev = {
+        claude: {
+          fiveHour: { remainingFraction: 1.0, resetTime: future5h },
+        },
+      };
+      const incoming = {
+        claude: {
+          fiveHour: { remainingFraction: 1.0, resetTime: undefined },
+        },
+      };
+      const merged = mergeProviderQuota(prev, incoming, now);
+      assert.equal(merged.claude.fiveHour.remainingFraction, 1.0);
+      assert.equal(merged.claude.fiveHour.resetTime, future5h, 'must not wipe valid resetTime with undefined');
+    });
+
     test('writeCache creates missing parent dir, ignores past resetTime, and considers providerQuota resetTime', () => {
       const previousCache = fs.existsSync(CACHE_PATH) ? fs.readFileSync(CACHE_PATH, 'utf8') : null;
       const cacheDir = path.dirname(CACHE_PATH);

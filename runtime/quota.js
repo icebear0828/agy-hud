@@ -281,6 +281,7 @@ module.exports = {
   readCache: cacheMod.readCache,
   writeCache,
   mergeProviderQuota,
+  persistStdinProviderQuota: cacheMod.persistStdinProviderQuota,
   readCachePayload,
   readCacheLastRefreshed,
   readCacheFallback,

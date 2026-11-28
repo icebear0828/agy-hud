@@ -88,6 +88,8 @@ describe('quota-capacity / helpers & bucket resolution', () => {
     assert.equal(resolveModelPricingKey('Claude Sonnet 4.6'), 'sonnet');
     assert.equal(resolveModelPricingKey('claude-haiku-4'), 'haiku');
     assert.equal(resolveModelPricingKey('gemini-4-argon'), 'argon');
+    assert.equal(resolveModelPricingKey('Gemini 4 Carbon (High)'), 'carbon');
+    assert.equal(resolveModelPricingKey('gemini-4-carbon-high'), 'carbon');
     assert.equal(resolveModelPricingKey('gemini-3.1-pro-high'), 'pro');
     assert.equal(resolveModelPricingKey('gemini-3.5-flash-low'), 'flash');
     assert.equal(resolveModelPricingKey('gpt-4o'), 'gpt4');
@@ -850,5 +852,132 @@ describe('quota-capacity / multi-session, resumed-session, regression, multi-acc
     assert.equal(est.status, 'idle');
     assert.equal(est.remainingTokens, null);
     assert.equal(est.totalTokens, null);
+  });
+
+  test('Gemini 4 Carbon (High) shares google bucket at flagship rate, strips (High) label, and scales 16.67x on switch to Flash', () => {
+    const dir = makeTmpDir();
+    try {
+      const t0 = 1_700_000_000_000;
+      const state = { accountKey: 'acct-carbon', sessionStartedAt: t0 };
+
+      getQuotaCapacityEstimates(
+        { session_id: 's1', model: { id: 'gemini-4-carbon-high', display_name: 'Gemini 4 Carbon (High)' }, context_window: { total_input_tokens: 0, total_output_tokens: 0 } },
+        state,
+        makeQuotaData(t0, { google5h: 1.0 }),
+        {},
+        { rootDir: () => dir, now: () => t0 }
+      );
+
+      // Burn 500k tokens on Carbon (High) -> 5% drop -> Carbon total = 10M
+      const carbonEst = getQuotaCapacityEstimates(
+        {
+          session_id: 's1',
+          model: { id: 'gemini-4-carbon-high', display_name: 'Gemini 4 Carbon (High)' },
+          context_window: { total_input_tokens: 400_000, total_output_tokens: 100_000, current_usage: { cache_read_input_tokens: 300_000 } },
+        },
+        state,
+        makeQuotaData(t0, { google5h: 0.95 }),
+        {},
+        { rootDir: () => dir, now: () => t0 + 5_000 }
+      );
+      assert.equal(carbonEst.bucket, 'google');
+      assert.equal(carbonEst.modelKey, 'carbon');
+      assert.equal(carbonEst.modelName, 'Gemini 4 Carbon');
+      assert.equal(carbonEst.fiveHour.totalTokens, 10_000_000);
+
+      // Switch to Pro (same flagship 1.25/5.00/0.3125 rate, same window aggregate mix) -> 10M (no 16.7x crash!)
+      const proEst = getQuotaCapacityEstimates(
+        {
+          session_id: 's2',
+          model: { id: 'gemini-3.1-pro-high', display_name: 'Gemini 3.1 Pro (High)' },
+          context_window: { total_input_tokens: 0, total_output_tokens: 0 },
+        },
+        { accountKey: 'acct-carbon', sessionStartedAt: t0 + 10_000 },
+        makeQuotaData(t0, { google5h: 0.95 }),
+        {},
+        { rootDir: () => dir, now: () => t0 + 10_000 }
+      );
+      assert.equal(proEst.fiveHour.totalTokens, 10_000_000);
+
+      // Switch to Flash (16.67x cheaper per token) -> scales UP by 50/3 to ~166.67M!
+      const flashEst = getQuotaCapacityEstimates(
+        {
+          session_id: 's3',
+          model: { id: 'gemini-3.5-flash-high', display_name: 'Gemini 3.5 Flash (High)' },
+          context_window: { total_input_tokens: 0, total_output_tokens: 0 },
+        },
+        { accountKey: 'acct-carbon', sessionStartedAt: t0 + 15_000 },
+        makeQuotaData(t0, { google5h: 0.95 }),
+        {},
+        { rootDir: () => dir, now: () => t0 + 15_000 }
+      );
+      const ratio = flashEst.fiveHour.totalTokens / carbonEst.fiveHour.totalTokens;
+      assert.ok(Math.abs(ratio - (50 / 3)) < 0.01, `expected Flash/Carbon ratio ~16.67, got ${ratio}`);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('v1 ledger on disk with default-priced Google Carbon usage migrates cleanly to v2 without 16.67x shrinkage', () => {
+    const dir = makeTmpDir();
+    try {
+      const t0 = 1_795_904_000_000;
+      const weeklyReset = new Date(t0 + 4 * 86400_000).toISOString();
+      // Construct a v1 ledger matching real pre-fix Carbon sessions (recorded under 'default' Flash pricing)
+      const v1Ledger = {
+        version: 1,
+        accounts: {
+          'acct-v1': {
+            tier: 'Google AI Ultra',
+            lastSeenAt: t0 - 1000,
+            sessions: {
+              's-carbon': { totalIn: 1_391_643, out: 857_206, cache: 1_075_693, modelKey: 'default', ts: t0 - 1000 },
+            },
+            buckets: {
+              google: {
+                prior: { weekly: 1.888 }, // Polluted v1 prior
+                windows: {
+                  weekly: {
+                    resetMs: Date.parse(weeklyReset),
+                    openedAt: Date.parse(weeklyReset) - 7 * 86400_000,
+                    lastRemaining: 0.532845,
+                    hasSubPercentPrecision: true,
+                    liveUnits: 0.30102729375,
+                    lastTickUnits: 0.30102729375,
+                    observedUnits: 0.30102729375,
+                    observedDeltaQ: 0.02307686,
+                    observedRawTokens: 2_248_849,
+                    pendingRawTokens: 0,
+                    byModel: {
+                      default: { in: 315_950, out: 857_206, cache: 1_075_693 },
+                    },
+                    pendingByModel: {},
+                  },
+                },
+              },
+            },
+          },
+        },
+      };
+      fs.writeFileSync(getQuotaCapacityLedgerPath(dir), JSON.stringify(v1Ledger));
+
+      const est = getQuotaCapacityEstimates(
+        {
+          session_id: 's-new',
+          model: { id: 'gemini-4-carbon-high', display_name: 'Gemini 4 Carbon (High)' },
+          context_window: { total_input_tokens: 0, total_output_tokens: 0 },
+        },
+        { accountKey: 'acct-v1', sessionStartedAt: t0 },
+        makeQuotaData(t0, { googleWeek: { remainingFraction: 0.532845, resetTime: weeklyReset } }),
+        { tierName: 'Google AI Ultra' },
+        { rootDir: () => dir, now: () => t0 }
+      );
+
+      // 2,248,849 raw tokens / 0.02307686 deltaQ = ~97,450,389 tokens (NOT shrunk to 3.1M or 52.6M!)
+      assert.equal(est.weekly.status, 'ready');
+      assert.ok(est.weekly.totalTokens > 95_000_000 && est.weekly.totalTokens < 100_000_000, `expected ~97.45M, got ${est.weekly.totalTokens}`);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

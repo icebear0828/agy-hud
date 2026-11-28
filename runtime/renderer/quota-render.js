@@ -219,7 +219,10 @@ function createQuotaRenderers(ctx) {
       const key = isArgon ? 'Argon' : isGoogle ? 'Google' : isClaude ? 'Claude' : null;
       if (!key) continue;
 
-      if (q.windows?.fiveHour && !isObservationExpired(q.windows.fiveHour, now)) {
+      const hasValidFiveHour = Boolean(q.windows?.fiveHour && !isObservationExpired(q.windows.fiveHour, now));
+      const hasValidWeekly = Boolean(q.windows?.weekly && !isObservationExpired(q.windows.weekly, now));
+
+      if (hasValidFiveHour) {
         const cur = providerWindows[key].fiveHour;
         const win = q.windows.fiveHour;
         if (!cur || (win.observedAt || 0) > (cur.observedAt || 0) ||
@@ -227,7 +230,7 @@ function createQuotaRenderers(ctx) {
           providerWindows[key].fiveHour = win;
         }
       }
-      if (q.windows?.weekly && !isObservationExpired(q.windows.weekly, now)) {
+      if (hasValidWeekly) {
         const cur = providerWindows[key].weekly;
         const win = q.windows.weekly;
         if (!cur || (win.observedAt || 0) > (cur.observedAt || 0) ||
@@ -236,7 +239,7 @@ function createQuotaRenderers(ctx) {
         }
       }
 
-      if (q.resetTime && !q.windows?.fiveHour && !q.windows?.weekly) {
+      if (q.resetTime && !hasValidFiveHour && !hasValidWeekly) {
         const winType = classifyQuotaWindow(q.resetTime, now);
         if (winType === 'fiveHour') {
           const cur = providerWindows[key].fiveHour;
@@ -259,15 +262,23 @@ function createQuotaRenderers(ctx) {
       }
     }
 
-    // Provider summaries are authoritative and must win over model-derived data.
+    // Provider summaries are authoritative and must win over model-derived data,
+    // while preserving non-expired model resetTime when summary omits resetTime.
+    const applyAuthWindow = (currentWin, authWin) => {
+      if (!authWin || isObservationExpired(authWin, now)) return currentWin;
+      if (!authWin.resetTime && currentWin?.resetTime && !isObservationExpired(currentWin, now)) {
+        return { ...authWin, resetTime: currentWin.resetTime };
+      }
+      return authWin;
+    };
     const pq = data?.providerQuota;
     if (pq && typeof pq === 'object') {
-      if (pq.google?.fiveHour && !isObservationExpired(pq.google.fiveHour, now)) providerWindows.Google.fiveHour = pq.google.fiveHour;
-      if (pq.google?.weekly && !isObservationExpired(pq.google.weekly, now)) providerWindows.Google.weekly = pq.google.weekly;
-      if (pq.claude?.fiveHour && !isObservationExpired(pq.claude.fiveHour, now)) providerWindows.Claude.fiveHour = pq.claude.fiveHour;
-      if (pq.claude?.weekly && !isObservationExpired(pq.claude.weekly, now)) providerWindows.Claude.weekly = pq.claude.weekly;
-      if (pq.argon?.fiveHour && !isObservationExpired(pq.argon.fiveHour, now)) providerWindows.Argon.fiveHour = pq.argon.fiveHour;
-      if (pq.argon?.weekly && !isObservationExpired(pq.argon.weekly, now)) providerWindows.Argon.weekly = pq.argon.weekly;
+      providerWindows.Google.fiveHour = applyAuthWindow(providerWindows.Google.fiveHour, pq.google?.fiveHour);
+      providerWindows.Google.weekly = applyAuthWindow(providerWindows.Google.weekly, pq.google?.weekly);
+      providerWindows.Claude.fiveHour = applyAuthWindow(providerWindows.Claude.fiveHour, pq.claude?.fiveHour);
+      providerWindows.Claude.weekly = applyAuthWindow(providerWindows.Claude.weekly, pq.claude?.weekly);
+      providerWindows.Argon.fiveHour = applyAuthWindow(providerWindows.Argon.fiveHour, pq.argon?.fiveHour);
+      providerWindows.Argon.weekly = applyAuthWindow(providerWindows.Argon.weekly, pq.argon?.weekly);
     }
 
     const renderWindowItem = (label, win) => {

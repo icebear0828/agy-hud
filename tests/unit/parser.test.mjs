@@ -591,6 +591,21 @@ test('parseAgyQuota supports Argon keys, clamps fractions, and handles Proto3 om
   assert.equal(parsed.google.fiveHour.resetTime, '2026-12-01T10:00:00Z');
 });
 
+test('parseAgyQuota treats Go/Protobuf zero timestamps (1970-01-01 / 0001-01-01) as omitted resetTime', () => {
+  const parsed = parseAgyQuota({
+    '3p-5h': { remaining_fraction: 1, reset_time: '1970-01-01T00:00:00Z' },
+    '3p-weekly': { remaining_fraction: 1, reset_time: '0001-01-01T00:00:00Z' },
+    'gemini-5h': { reset_time: '1970-01-01T00:00:00Z' }, // omitted fraction + zero timestamp -> invalid/empty, must reject
+  });
+
+  assert.ok(parsed);
+  assert.equal(parsed.claude.fiveHour.remainingFraction, 1);
+  assert.equal(parsed.claude.fiveHour.resetTime, undefined, '1970-01-01T00:00:00Z must not be kept as an expired resetTime');
+  assert.equal(parsed.claude.weekly.remainingFraction, 1);
+  assert.equal(parsed.claude.weekly.resetTime, undefined);
+  assert.equal(parsed.google, undefined, 'omitted fraction with zero-epoch reset_time must not fabricate 0% quota');
+});
+
 test('getSessionState decodes oauth_creds.json base64url id_token containing - and _', async () => {
   await withTempHome(async (geminiDir) => {
     const payloadObj = {

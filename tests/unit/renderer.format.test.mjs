@@ -14,6 +14,9 @@ describe('renderer / format helpers', () => {
       assert.equal(abbreviateDisplayName('Gemini 4 Argon (Medium)'), 'Gemini 4 Argon(M)');
       assert.equal(abbreviateDisplayName('Gemini 4 Argon (High)'), 'Gemini 4 Argon(H)');
       assert.equal(abbreviateDisplayName('Gemini 4 Argon (Low)'), 'Gemini 4 Argon(L)');
+      assert.equal(abbreviateDisplayName('Gemini 4 Carbon (High)'), 'Gemini 4 Carbon(H)');
+      assert.equal(abbreviateDisplayName('Gemini 4 Carbon (Medium)'), 'Gemini 4 Carbon(M)');
+      assert.equal(abbreviateDisplayName('Gemini 4 Hydrogen (XHigh)'), 'Gemini 4 Hydrogen(XH)');
       assert.equal(abbreviateDisplayName('Claude Sonnet 4.6 (Thinking)'), 'Sonnet 4.6(Th)');
       assert.equal(abbreviateDisplayName('Claude Opus 4.6 (Thinking)'), 'Opus 4.6(Th)');
       assert.equal(abbreviateDisplayName('GPT-OSS 120B (Medium)'), 'GPT-OSS 120B');
@@ -37,6 +40,7 @@ describe('renderer / format helpers', () => {
       assert.equal(compactModelName('Gemini 3.5 Flash (Medium)'), 'Flash');
       assert.equal(compactModelName('Gemini 3.1 Pro (Low)'), 'Pro');
       assert.equal(compactModelName('Gemini 4 Argon (Medium)'), 'Argon');
+      assert.equal(compactModelName('Gemini 4 Carbon (High)'), 'Carbon');
       assert.equal(compactModelName('Claude Sonnet 4.6 (Thinking)'), 'Sonnet');
       assert.equal(compactModelName('Claude Opus 4.6 (Thinking)'), 'Opus');
       assert.equal(compactModelName('GPT-OSS 120B (Medium)'), 'GPT');
@@ -44,6 +48,8 @@ describe('renderer / format helpers', () => {
       assert.equal(compactModelName('gemini-3.1-pro-low'), 'Pro');
       assert.equal(compactModelName('gemini-4-argon'), 'Argon');
       assert.equal(compactModelName('gemini-4-argon-high'), 'Argon');
+      assert.equal(compactModelName('gemini-4-carbon-high'), 'Carbon');
+      assert.equal(compactModelName('Gemini 4 Hydrogen (XHigh)'), 'Hydrogen');
       assert.equal(compactModelName('claude-sonnet-4-6'), 'Sonnet');
       assert.equal(compactModelName('claude-opus-4-6-thinking'), 'Opus');
     });

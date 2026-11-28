@@ -27,6 +27,12 @@ const MODEL_PRICING = [
     cacheRead: 0.3125,
   },
   {
+    pattern: /carbon/i,
+    input: 1.25,
+    output: 5.00,
+    cacheRead: 0.3125,
+  },
+  {
     pattern: /pro/i,
     input: 1.25,
     output: 5.00,
@@ -105,20 +111,14 @@ function firstFiniteToken(...values) {
 }
 
 /**
- * Calculates estimated cost from token counts and model pricing.
- * Aligns cached vs uncached input token billing with renderer.js:
- * when `total_input_tokens` (session cumulative) is present, cached tokens
- * from `current_usage` or top-level fields are subtracted so they are not
- * double-billed at the uncached input rate.
+ * Extracts normalized cumulative token counts from an agyData/transcript usage object.
  *
- * @param {string} modelNameOrId
  * @param {Object} tokens
- * @returns {number|null}
+ * @returns {{ rawIn: number, uncachedIn: number, out: number, cacheRead: number, cacheWrite: number, hasTotalIn: boolean }|null}
  */
-function calculateTokenCost(modelNameOrId, tokens) {
+function extractTokenSnapshot(tokens) {
   if (!tokens || typeof tokens !== 'object') return null;
 
-  const pricing = getModelPricing(modelNameOrId);
   const cu = tokens.current_usage && typeof tokens.current_usage === 'object'
     ? tokens.current_usage
     : null;
@@ -134,25 +134,119 @@ function calculateTokenCost(modelNameOrId, tokens) {
   ) ?? 0;
   const cacheTotal = cacheRead + cacheWrite;
 
-  let uncachedIn = 0;
   const totalIn = firstFiniteToken(tokens.total_input_tokens);
-  if (totalIn !== undefined) {
-    uncachedIn = Math.max(0, totalIn - cacheTotal);
-  } else {
-    uncachedIn = firstFiniteToken(tokens.input_tokens, cu?.input_tokens) ?? 0;
-  }
+  const hasTotalIn = totalIn !== undefined;
+  const uncachedIn = hasTotalIn
+    ? Math.max(0, totalIn - cacheTotal)
+    : (firstFiniteToken(tokens.input_tokens, cu?.input_tokens) ?? 0);
+  const rawIn = hasTotalIn ? totalIn : uncachedIn;
 
-  const outTokens = firstFiniteToken(
+  const out = firstFiniteToken(
     tokens.total_output_tokens,
     tokens.output_tokens,
     cu?.output_tokens
   ) ?? 0;
 
+  return {
+    rawIn,
+    uncachedIn,
+    out,
+    cacheRead,
+    cacheWrite,
+    hasTotalIn,
+  };
+}
+
+/**
+ * Calculates incremental USD cost for monotonic token deltas between two snapshots,
+ * pricing ONLY newly observed tokens at the active model's rate so in-session model
+ * switches never retroactively reprice past turns or freeze on cheaper models.
+ *
+ * @param {string} modelNameOrId
+ * @param {Object|null} prevSnap
+ * @param {Object} currSnap
+ * @returns {{ deltaCost: number, nextTokens: Object }|null}
+ */
+function calculateTokenDeltaCost(modelNameOrId, prevSnap, currSnap) {
+  if (!currSnap || typeof currSnap !== 'object') return null;
+
+  const pricing = getModelPricing(modelNameOrId);
+  if (!prevSnap || typeof prevSnap !== 'object') {
+    const initialCost = (
+      (currSnap.uncachedIn / 1_000_000) * pricing.input +
+      (currSnap.cacheWrite / 1_000_000) * pricing.input +
+      (currSnap.out / 1_000_000) * pricing.output +
+      (currSnap.cacheRead / 1_000_000) * pricing.cacheRead
+    );
+    return {
+      deltaCost: Number.isFinite(initialCost) && initialCost >= 0 ? initialCost : 0,
+      nextTokens: {
+        rawIn: currSnap.rawIn,
+        out: currSnap.out,
+        cacheRead: currSnap.cacheRead,
+        cacheWrite: currSnap.cacheWrite,
+        hasTotalIn: Boolean(currSnap.hasTotalIn),
+      },
+    };
+  }
+
+  const cumRawIn = Math.max(prevSnap.rawIn || 0, currSnap.rawIn || 0);
+  const cumOut = Math.max(prevSnap.out || 0, currSnap.out || 0);
+  const rawCacheReadMax = Math.max(prevSnap.cacheRead || 0, currSnap.cacheRead || 0);
+  const cumCacheRead = currSnap.hasTotalIn ? Math.min(cumRawIn, rawCacheReadMax) : rawCacheReadMax;
+  const rawCacheWriteMax = Math.max(prevSnap.cacheWrite || 0, currSnap.cacheWrite || 0);
+  const cumCacheWrite = currSnap.hasTotalIn
+    ? Math.min(Math.max(0, cumRawIn - cumCacheRead), rawCacheWriteMax)
+    : rawCacheWriteMax;
+
+  const dRawIn = Math.max(0, cumRawIn - (prevSnap.rawIn || 0));
+  const dCacheRead = Math.max(0, cumCacheRead - (prevSnap.cacheRead || 0));
+  const dCacheWrite = Math.max(0, cumCacheWrite - (prevSnap.cacheWrite || 0));
+  const dUncachedIn = currSnap.hasTotalIn
+    ? Math.max(0, dRawIn - dCacheRead - dCacheWrite)
+    : dRawIn;
+  const dOut = Math.max(0, cumOut - (prevSnap.out || 0));
+
+  const deltaCost = (
+    (dUncachedIn / 1_000_000) * pricing.input +
+    (dCacheWrite / 1_000_000) * pricing.input +
+    (dOut / 1_000_000) * pricing.output +
+    (dCacheRead / 1_000_000) * pricing.cacheRead
+  );
+
+  return {
+    deltaCost: Number.isFinite(deltaCost) && deltaCost > 0 ? deltaCost : 0,
+    nextTokens: {
+      rawIn: cumRawIn,
+      out: cumOut,
+      cacheRead: cumCacheRead,
+      cacheWrite: cumCacheWrite,
+      hasTotalIn: Boolean(currSnap.hasTotalIn),
+    },
+  };
+}
+
+/**
+ * Calculates estimated cost from token counts and model pricing.
+ * Aligns cached vs uncached input token billing with renderer.js:
+ * when `total_input_tokens` (session cumulative) is present, cached tokens
+ * from `current_usage` or top-level fields are subtracted so they are not
+ * double-billed at the uncached input rate.
+ *
+ * @param {string} modelNameOrId
+ * @param {Object} tokens
+ * @returns {number|null}
+ */
+function calculateTokenCost(modelNameOrId, tokens) {
+  const snap = extractTokenSnapshot(tokens);
+  if (!snap) return null;
+
+  const pricing = getModelPricing(modelNameOrId);
   const cost = (
-    (uncachedIn / 1_000_000) * pricing.input +
-    (cacheWrite / 1_000_000) * pricing.input +
-    (outTokens / 1_000_000) * pricing.output +
-    (cacheRead / 1_000_000) * pricing.cacheRead
+    (snap.uncachedIn / 1_000_000) * pricing.input +
+    (snap.cacheWrite / 1_000_000) * pricing.input +
+    (snap.out / 1_000_000) * pricing.output +
+    (snap.cacheRead / 1_000_000) * pricing.cacheRead
   );
 
   return Number.isFinite(cost) && cost >= 0 ? cost : null;
@@ -202,9 +296,12 @@ module.exports = {
   DEFAULT_PRICING,
   getModelPricing,
   getNativeCostUsd,
+  extractTokenSnapshot,
+  calculateTokenDeltaCost,
   calculateTokenCost,
   getSessionCostUsd,
   formatUsd,
   isBedrockModelId,
   isVertexModelId,
+  isRoutedModelId,
 };

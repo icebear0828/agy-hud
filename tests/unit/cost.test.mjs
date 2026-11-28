@@ -85,6 +85,11 @@ test('exports MODEL_PRICING, DEFAULT_PRICING, and getModelPricing including argo
   const argon = getModelPricing('gemini-4-argon');
   assert.ok(argon.input > DEFAULT_PRICING.input, 'argon must have dedicated pricing entry');
 
+  const carbon = getModelPricing('Gemini 4 Carbon (High)');
+  assert.equal(carbon.input, 1.25, 'carbon must use flagship 1.25/5.00 pricing rather than flash default');
+  assert.equal(carbon.output, 5.00);
+  assert.equal(carbon.cacheRead, 0.3125);
+
   const gptOss = getModelPricing('gpt-oss-120b-medium');
   assert.ok(gptOss.input > DEFAULT_PRICING.input, 'gpt-oss must have gpt pricing entry rather than flash default');
 

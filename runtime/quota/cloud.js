@@ -7,6 +7,7 @@ const {
   discoverAgentModelIds,
   resolveDeprecatedIds,
   normalizeQuotaModels,
+  isObservationExpired,
   createUnavailableQuotaResult,
 } = require('./models.js');
 
@@ -176,7 +177,7 @@ function parseQuotaSummary(data) {
     for (const b of buckets) {
       if (!b || typeof b.resetTime !== 'string') continue;
       const ts = Date.parse(b.resetTime);
-      if (!Number.isFinite(ts)) continue;
+      if (!Number.isFinite(ts) || ts <= 0) continue;
       const bucketId = typeof b.bucketId === 'string' ? b.bucketId : '';
       const bucketIdLower = bucketId.toLowerCase();
       let target = null;
@@ -243,16 +244,22 @@ function enrichModelsWithQuotaSummary(models, summary, now = Date.now()) {
     if (!providerSummary) return m;
     const windows = { ...(m.windows || {}) };
     if (providerSummary.weekly) {
+      const prevReset = windows.weekly && !isObservationExpired(windows.weekly, now)
+        ? windows.weekly.resetTime
+        : null;
       windows.weekly = {
         remainingFraction: providerSummary.weekly.remainingFraction,
-        resetTime: providerSummary.weekly.resetTime,
+        resetTime: providerSummary.weekly.resetTime || prevReset || null,
         observedAt: now,
       };
     }
     if (providerSummary.fiveHour) {
+      const prevReset = windows.fiveHour && !isObservationExpired(windows.fiveHour, now)
+        ? windows.fiveHour.resetTime
+        : null;
       windows.fiveHour = {
         remainingFraction: providerSummary.fiveHour.remainingFraction,
-        resetTime: providerSummary.fiveHour.resetTime,
+        resetTime: providerSummary.fiveHour.resetTime || prevReset || null,
         observedAt: now,
       };
     }

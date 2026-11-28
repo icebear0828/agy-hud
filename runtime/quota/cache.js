@@ -117,7 +117,12 @@ function mergeProviderQuota(prev, incoming, now = Date.now()) {
     if (incProvider) {
       for (const [winKey, winVal] of Object.entries(incProvider)) {
         if (winVal && typeof winVal === 'object' && !isObservationExpired(winVal, now)) {
-          windows[winKey] = winVal;
+          const prevWin = windows[winKey];
+          if (!winVal.resetTime && prevWin?.resetTime && !isObservationExpired(prevWin, now)) {
+            windows[winKey] = { ...winVal, resetTime: prevWin.resetTime };
+          } else {
+            windows[winKey] = winVal;
+          }
         }
       }
     }
@@ -338,6 +343,77 @@ function readCacheFallback(snapshot = undefined) {
   }
 }
 
+function hasProviderQuotaChanged(prev, next) {
+  if (!next || typeof next !== 'object') return false;
+  if (!prev || typeof prev !== 'object') return true;
+  for (const [prov, wins] of Object.entries(next)) {
+    if (!wins || typeof wins !== 'object') continue;
+    const prevWins = prev[prov];
+    if (!prevWins || typeof prevWins !== 'object') return true;
+    for (const [wKey, wVal] of Object.entries(wins)) {
+      if (!wVal || typeof wVal !== 'object') continue;
+      const pVal = prevWins[wKey];
+      if (!pVal || typeof pVal !== 'object') return true;
+      if ((pVal.resetTime || null) !== (wVal.resetTime || null)) return true;
+      if (Math.abs((Number(pVal.remainingFraction) || 0) - (Number(wVal.remainingFraction) || 0)) >= 1e-6) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Persist authoritative stdin providerQuota into an existing token-matched cache
+ * payload without altering expiresAt or lastRefreshed (preserving cloud SWR cadence),
+ * so subsequent quota-less statusline ticks never flash fake 100% defaults.
+ *
+ * @param {Object|null} stdinProviderQuota
+ * @param {string|Object} tokenOrAccessToken
+ * @param {Object|null} [snapshot]
+ * @param {Array|null} [enrichedData]
+ * @param {number} [now]
+ * @returns {boolean}
+ */
+function persistStdinProviderQuota(stdinProviderQuota, tokenOrAccessToken, snapshot = undefined, enrichedData = null, now = Date.now()) {
+  if (!stdinProviderQuota || typeof stdinProviderQuota !== 'object' || !tokenOrAccessToken) {
+    return false;
+  }
+  const raw = snapshot !== undefined ? snapshot : readCacheSnapshot();
+  if (!raw || raw.version !== CACHE_VERSION || !Array.isArray(raw.data)) {
+    return false;
+  }
+  if (!doesCachePayloadMatchToken(raw, tokenOrAccessToken)) {
+    return false;
+  }
+
+  const nextProviderQuota = mergeProviderQuota(raw.providerQuota, stdinProviderQuota, now);
+  if (!hasProviderQuotaChanged(raw.providerQuota, nextProviderQuota)) {
+    return false;
+  }
+
+  const cleanData = Array.isArray(enrichedData) && enrichedData.length > 0
+    ? enrichedData.map(item => ({ ...item }))
+    : raw.data;
+
+  const payload = {
+    ...raw,
+    providerQuota: nextProviderQuota,
+    data: cleanData,
+  };
+
+  const tmpPath = `${CACHE_PATH}.stdin.${process.pid}.${now}`;
+  try {
+    fs.mkdirSync(path.dirname(CACHE_PATH), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(tmpPath, JSON.stringify(payload), { mode: 0o600 });
+    fs.renameSync(tmpPath, CACHE_PATH);
+    return true;
+  } catch {
+    try { fs.unlinkSync(tmpPath); } catch {}
+    return false;
+  }
+}
+
 module.exports = {
   CACHE_PATH,
   CACHE_VERSION,
@@ -349,6 +425,7 @@ module.exports = {
   doesCachePayloadMatchToken,
   didAccessTokenRotate,
   mergeProviderQuota,
+  persistStdinProviderQuota,
   readCacheSnapshot,
   readCache,
   readCacheRaw,

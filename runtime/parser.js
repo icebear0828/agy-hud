@@ -486,16 +486,21 @@ function parseAgyInput(jsonStr) {
 
 function parseQuotaBucketEntry(entry) {
   if (!entry || typeof entry !== 'object') return null;
-  const resetTime = typeof entry.reset_time === 'string' ? entry.reset_time : null;
-  const hasValidResetTime = Boolean(resetTime && Number.isFinite(Date.parse(resetTime)));
+  const rawResetTime = typeof entry.reset_time === 'string' ? entry.reset_time.trim() : null;
+  const parsedResetMs = rawResetTime ? Date.parse(rawResetTime) : Number.NaN;
+  const isMalformedReset = rawResetTime !== null && !Number.isFinite(parsedResetMs);
+  if (isMalformedReset) return null;
+
+  // Go/Protobuf unset timestamps serialize as "1970-01-01T00:00:00Z" or "0001-01-01T00:00:00Z" (epoch <= 0).
+  // Treat zero-epoch values as omitted reset_time so they never poison valid model reset countdowns.
+  const hasValidResetTime = Boolean(rawResetTime && parsedResetMs > 0);
   const rawFraction = entry.remaining_fraction;
   const hasNumericFraction = typeof rawFraction === 'number' && Number.isFinite(rawFraction);
 
   // Reject empty or malformed entries so they never overwrite valid cached
   // quota with 0%. Proto3 may omit a default 0 remaining_fraction, which is
-  // only accepted when a valid parseable reset_time is present.
+  // only accepted when a valid positive reset_time is present.
   if (!hasNumericFraction && !hasValidResetTime) return null;
-  if (resetTime !== null && !hasValidResetTime) return null;
 
   let remainingFraction = hasNumericFraction ? rawFraction : 0;
   if (remainingFraction < 0) remainingFraction = 0;
@@ -503,7 +508,7 @@ function parseQuotaBucketEntry(entry) {
 
   return {
     remainingFraction,
-    resetTime: hasValidResetTime ? resetTime : undefined,
+    resetTime: hasValidResetTime ? rawResetTime : undefined,
   };
 }
 

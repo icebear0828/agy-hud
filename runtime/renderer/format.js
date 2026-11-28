@@ -18,10 +18,10 @@ const DEFAULT_THRESHOLDS = {
 const DEFAULT_COLUMN_WIDTH = 40;
 const QUOTA_CHROME_WIDTH = 21;
 
-const TIER_ABBREVS = { Thinking: 'Th', High: 'H', Medium: 'M', Low: 'L' };
+const TIER_ABBREVS = { Thinking: 'Th', XHigh: 'XH', High: 'H', Medium: 'M', Low: 'L' };
 
 const ABBREVIATION_RULES = [
-  [/^Gemini ([\d.]+) (Flash|Pro|Argon) \((\w+)\)/, (_, ver, fam, tier) =>
+  [/^Gemini ([\d.]+) ([A-Za-z][A-Za-z0-9-]*(?: Lite)?) \((\w+)\)/, (_, ver, fam, tier) =>
     `Gemini ${ver} ${fam}(${TIER_ABBREVS[tier] || tier[0]})`],
   [/^Claude (\w+) ([\d.]+) \((\w+)\)/, (_, fam, ver, tier) =>
     `${fam} ${ver}(${TIER_ABBREVS[tier] || tier[0]})`],
@@ -42,10 +42,12 @@ function simplifyModelName(name) {
 }
 
 const COMPACT_NAME_RULES = [
-  [/^Gemini [\d.]+ (Flash|Pro|Argon).*/i, (_, fam) => fam],
+  [/^Gemini [\d.]+ (Flash|Pro|Argon|Carbon|Hydrogen).*/i, (_, fam) => fam[0].toUpperCase() + fam.slice(1).toLowerCase()],
   [/^Claude (\w+) [\d.]+ \((\w+)\)/i, (_, fam) => fam],
   [/^GPT-OSS .*/i, () => 'GPT'],
   [/gemini-.*argon/i, () => 'Argon'],
+  [/gemini-.*carbon/i, () => 'Carbon'],
+  [/gemini-.*hydrogen/i, () => 'Hydrogen'],
   [/gemini-.*flash/i, () => 'Flash'],
   [/gemini-.*pro/i, () => 'Pro'],
   [/claude-.*sonnet/i, () => 'Sonnet'],
