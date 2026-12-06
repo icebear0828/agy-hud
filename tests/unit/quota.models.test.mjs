@@ -1,6 +1,12 @@
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { quotaModule } from './_helpers/quota-test-utils.mjs';
+import modelsModule from '../../runtime/quota/models.js';
+
+const {
+  isObservationExpired,
+  pruneExpiredWindows,
+} = modelsModule;
 
 const {
   normalizeQuotaModels,
@@ -349,6 +355,25 @@ describe('quota / models', () => {
       assert.equal(pickCriticalWindow({ weekly }).window, 'weekly');
       assert.equal(pickCriticalWindow({}), null);
       assert.equal(pickCriticalWindow(null), null);
+    });
+
+    test('treats Go/Protobuf zero-epoch resetTime (1970-01-01 / 0001-01-01) as idle rather than expired', () => {
+      const now = Date.parse('2026-05-20T20:00:00Z');
+      const unixZero = { remainingFraction: 1, resetTime: '1970-01-01T00:00:00Z', observedAt: now };
+      const goZero = { remainingFraction: 1, resetTime: '0001-01-01T00:00:00Z', observedAt: now };
+      const realExpired = { remainingFraction: 0.1, resetTime: '2026-05-20T19:00:00Z', observedAt: now - 3600_000 };
+
+      assert.equal(isObservationExpired(unixZero, now), false);
+      assert.equal(isObservationExpired(goZero, now), false);
+      assert.equal(isObservationExpired(realExpired, now), true);
+
+      const pruned = pruneExpiredWindows({ fiveHour: unixZero, weekly: realExpired }, now);
+      assert.deepEqual(pruned.fiveHour, unixZero);
+      assert.equal(pruned.weekly, undefined);
+
+      const picked = pickCriticalWindow({ fiveHour: unixZero, weekly: goZero }, now);
+      assert.ok(picked);
+      assert.equal(picked.remainingFraction, 1);
     });
   });
 });

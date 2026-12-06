@@ -88,6 +88,9 @@ function classifyQuotaWindow(resetTime, now = Date.now()) {
 function isObservationExpired(observation, now = Date.now()) {
   if (!observation || !observation.resetTime) return false;
   const t = new Date(observation.resetTime).getTime();
+  // Go/Protobuf unset timestamps ("1970-01-01T00:00:00Z" or "0001-01-01T00:00:00Z",
+  // epoch <= 0) denote an idle/unused full quota bucket rather than an expired cycle.
+  if (Number.isFinite(t) && t <= 0) return false;
   return Number.isFinite(t) && t <= now;
 }
 
