@@ -235,7 +235,11 @@ powershell -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.c
 ### 配置项说明
 - **`theme`**：定制 HUD 各组件的前景颜色（`primary`、`secondary`、`warning`、`critical`）。支持终端 ANSI 标准色（`green`、`gray`、`yellow`、`red`、`blue`、`magenta`、`cyan`）。
 - **`display`**：
-  - `quotaStyle`：额度显示样式，可选 `"table"`（默认 2×2 Provider 表格）、`"compact"`（内联单模型额度 + 迷你进度条）或 `"models"`（单模型双列对齐）。
+  - `quotaStyle`：额度显示样式，可选 `"table"`（默认 2×2 Provider 表格）、`"compact"`（内联单模型额度 + 迷你进度条）、`"models"`（单模型双列对齐）或 `"adaptive"`（宽度自适应两行排版：纯文本元数据行 + 单行无边框统一进度条，兼容 cmux 等终端并支持模式/运行时徽章及 `maxWidth`）。
+  - `showModeBadges`：在 `"adaptive"` 模式下显示会话模式徽章（`[plan]`、`[auto]`、`[accept-edits]`、`[sandbox]`、`@agent`、`[vim]`，默认 `true`）。
+  - `showRuntimeBadges`：在 `"adaptive"` 模式下显示运行时状态角标（`agents`、`bg`、`art`、`queued`、`confirm?`、`>200k`，默认 `true`）。
+  - `compactPlanName`：在 `"adaptive"` 模式下精简订阅档位名称（如 `Google AI Ultra` → `Ultra`，默认 `true`）。
+  - `maxWidth`：`"adaptive"` 模式手动指定折行宽度（省略时自动检测终端列宽）。
   - `showTokenBar`：是否展示第 2 行 Token 用量明细。
   - `showBreadcrumbs`：是否展示工作区记忆文件/面包屑。
   - `showGitBranch`：是否显示当前 Git 分支。

@@ -519,3 +519,110 @@ describe('renderer / P0 & P1 hardening', () => {
     assert.match(output, /1 钩子/);
   });
 });
+
+describe('renderer / adaptive layout mode', () => {
+  test('renders 2-row width-aware layout with bracketless bars, mode/runtime badges, compact plan, and provider gauges', () => {
+    const state = {
+      steps: 5,
+      branch: 'feat/adaptive',
+      currentDir: 'my-repo',
+      memoryFile: 'AGENTS.md',
+      quotaCapacity: null,
+    };
+    const agyData = {
+      model: { display_name: 'Gemini 4 Neon (XHigh)' },
+      cycle_mode: 'plan',
+      sandbox: { enabled: true },
+      agent: { name: 'reviewer' },
+      vim: { mode: 'NORMAL' },
+      subagents: [{ status: 'running' }, { status: 'done' }],
+      task_count: 2,
+      artifact_count: 1,
+      pending_input_count: 1,
+      tool_confirmation_pending: true,
+      exceeds_200k_tokens: true,
+      context_window: {
+        total_input_tokens: 250_000,
+        total_output_tokens: 12_000,
+        context_window_size: 1_000_000,
+        used_percentage: 25,
+      },
+    };
+    const quotaData = Object.assign([], {
+      providerQuota: {
+        google: { fiveHour: { remainingFraction: 0.85 }, weekly: { remainingFraction: 0.9 } },
+        claude: { fiveHour: { remainingFraction: 1.0 }, weekly: { remainingFraction: 0.5 } },
+        argon: { weekly: { remainingFraction: 0.75 } },
+      },
+    });
+
+    const output = renderHUD(state, agyData, {
+      display: {
+        quotaStyle: 'adaptive',
+        maxWidth: 200,
+        unicode: true,
+        useNerdFonts: false,
+        showQuotaBudget: false,
+        showQuotaCapacity: false,
+      },
+    }, quotaData, 'Google AI Ultra');
+    const plain = output.replace(/\x1b\[[0-9;]*m/g, '');
+    const lines = plain.split('\n');
+
+    assert.equal(lines.length, 2, 'wide adaptive layout should fit cleanly on 2 rows');
+    assert.match(lines[0], /\[Neon ◑ xhigh\] \[plan\] \[sandbox\] @reviewer \[NORMAL\]/);
+    assert.match(lines[0], /my-repo git:\(feat\/adaptive\)/);
+    assert.match(lines[0], /Ultra/);
+    assert.match(lines[0], /1 agent · 2 bg · 1 art · 1 queued · confirm\?/);
+    assert.doesNotMatch(lines[0], /█/, 'Row 1 must remain pure text with no bar glyphs');
+
+    assert.match(lines[1], /Context .* 25% \(250k\/1M\) >200k/);
+    assert.match(lines[1], /Google 5h .* 85% · wk .* 90%/);
+    assert.match(lines[1], /Claude 5h .* 100% · wk .* 50%/);
+    assert.match(lines[1], /Argon wk .* 75%/);
+    assert.doesNotMatch(lines[1], /\[█/, 'adaptive gauges use bracketless smooth bars');
+  });
+
+  test('respects showModeBadges, showRuntimeBadges, compactPlanName, narrow maxWidth wrapping, ASCII fallback, and Budget/Est Row 3', () => {
+    const state = {
+      steps: 1,
+      branch: 'main',
+      currentDir: 'app',
+      quotaCapacity: {
+        bucket: 'google',
+        modelName: 'Neon',
+        fiveHour: { status: 'ready', remainingFraction: 0.8, totalUsd: 50, remainingUsd: 40, totalTokens: 5_000_000, remainingTokens: 4_000_000 },
+        weekly: { status: 'ready', remainingFraction: 0.9, totalUsd: 200, remainingUsd: 180, totalTokens: 20_000_000, remainingTokens: 18_000_000 },
+      },
+    };
+    const agyData = {
+      model: { display_name: 'Gemini 4 Neon (XHigh)' },
+      cycle_mode: 'auto',
+      task_count: 3,
+      context_window: { total_input_tokens: 1000, total_output_tokens: 500, context_window_size: 1_000_000, used_percentage: 10 },
+    };
+
+    const output = renderHUD(state, agyData, {
+      display: {
+        quotaStyle: 'adaptive',
+        maxWidth: 65,
+        unicode: false,
+        useNerdFonts: false,
+        showModeBadges: false,
+        showRuntimeBadges: false,
+        compactPlanName: false,
+        showQuotaBudget: true,
+        showQuotaCapacity: true,
+      },
+    }, [], 'Google AI Pro');
+    const plain = output.replace(/\x1b\[[0-9;]*m/g, '');
+
+    assert.doesNotMatch(plain, /\[auto\]/);
+    assert.doesNotMatch(plain, /3 bg/);
+    assert.match(plain, /Google AI Pro/);
+    assert.doesNotMatch(plain, /[│█░◑]/, 'ASCII fallback must emit zero Unicode box/bar glyphs');
+    assert.match(plain, /~ Budget \(Google\): 5h ~\$40\.00\/\$50\.00/);
+    assert.match(plain, /~ Est \(Neon\): 5h ~4M\/5M tok/);
+    assert.ok(plain.split('\n').length >= 3, 'narrow maxWidth + budget/est should wrap cleanly');
+  });
+});

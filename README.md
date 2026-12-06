@@ -235,7 +235,11 @@ Run `node ~/.gemini/antigravity-cli/agy-hud-runtime/runtime/bin/agy-hud.js --con
 ### Configuration fields
 - **`theme`**: Map of HUD component colors (`primary`, `secondary`, `warning`, `critical`). Supports standard terminal colors (`green`, `gray`, `yellow`, `red`, `blue`, `magenta`, `cyan`).
 - **`display`**:
-  - `quotaStyle`: `"table"` (default 2x2 provider layout), `"compact"` (inline quota + provider mini bars), or `"models"` (per-model 2-column grid).
+  - `quotaStyle`: `"table"` (default 2x2 provider layout), `"compact"` (inline quota + provider mini bars), `"models"` (per-model 2-column grid), or `"adaptive"` (width-aware 2-row layout: pure-text metadata row + single unified bracketless gauge row, with optional mode/runtime badges and `maxWidth` override).
+  - `showModeBadges`: In `"adaptive"` mode, display active session mode badges (`[plan]`, `[auto]`, `[accept-edits]`, `[sandbox]`, `@agent`, `[vim]`; default `true`).
+  - `showRuntimeBadges`: In `"adaptive"` mode, display live runtime counters (`agents`, `bg`, `art`, `queued`, `confirm?`, `>200k`; default `true`).
+  - `compactPlanName`: In `"adaptive"` mode, shorten plan labels (`Google AI Ultra` → `Ultra`, `Google AI Pro` → `Pro`, etc.; default `true`).
+  - `maxWidth`: Optional explicit column width override for `"adaptive"` wrapping (auto-detected when omitted).
   - `showTokenBar`: Whether to display the token breakdown on line 2.
   - `showBreadcrumbs`: Whether to display workspace memory / file breadcrumbs.
   - `showGitBranch`: Whether to display the current Git branch.
