@@ -347,6 +347,87 @@ function scanBrainTranscriptSteps(rootDir, minMtimeMs = 0) {
   return results;
 }
 
+/**
+ * Query Git branch and working-tree status in a single subprocess call using
+ * `git --no-optional-locks status --porcelain=v2 --branch`.
+ * Skips git entirely when `vcsType` explicitly names a non-git VCS (e.g. `jj`, `hg`).
+ *
+ * @param {string} cwd
+ * @param {{ includeStatus?: boolean, vcsType?: string|null }} [opts]
+ * @returns {{ branch: string|null, status: { staged: boolean, modified: boolean, untracked: boolean, ahead: number, behind: number }|null, gitPath: string|null }}
+ */
+function getGitInfo(cwd, { includeStatus = true, vcsType = null } = {}) {
+  if (vcsType && vcsType !== 'git') {
+    return { branch: null, status: null, gitPath: null };
+  }
+
+  let gitPath = null;
+  try {
+    gitPath = resolveSafeExecutable('git');
+  } catch {}
+
+  if (!gitPath) {
+    return { branch: null, status: null, gitPath: null };
+  }
+
+  if (includeStatus) {
+    try {
+      const out = execFileSync(
+        gitPath,
+        ['--no-optional-locks', 'status', '--porcelain=v2', '--branch'],
+        {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+          cwd,
+          timeout: 300,
+        }
+      );
+      let branch = null;
+      let oid = null;
+      let ahead = 0;
+      let behind = 0;
+      let staged = false;
+      let modified = false;
+      let untracked = false;
+
+      for (const rawLine of out.split(/\r?\n/)) {
+        if (!rawLine) continue;
+        if (rawLine.startsWith('# branch.head ')) {
+          branch = rawLine.slice('# branch.head '.length).trim();
+        } else if (rawLine.startsWith('# branch.oid ')) {
+          oid = rawLine.slice('# branch.oid '.length).trim();
+        } else if (rawLine.startsWith('# branch.ab ')) {
+          const match = /\+(\d+)\s+-(\d+)/.exec(rawLine);
+          if (match) {
+            ahead = parseInt(match[1], 10) || 0;
+            behind = parseInt(match[2], 10) || 0;
+          }
+        } else if (rawLine.startsWith('1 ') || rawLine.startsWith('2 ') || rawLine.startsWith('u ')) {
+          const x = rawLine[2];
+          const y = rawLine[3];
+          if (x && x !== '.') staged = true;
+          if (y && y !== '.') modified = true;
+        } else if (rawLine.startsWith('? ')) {
+          untracked = true;
+        }
+      }
+
+      if (branch === '(detached)') {
+        branch = oid && oid !== '(initial)' ? `@${oid.slice(0, 7)}` : 'HEAD';
+      }
+      return {
+        branch: branch || null,
+        status: branch ? { staged, modified, untracked, ahead, behind } : null,
+        gitPath,
+      };
+    } catch {
+      return { branch: null, status: null, gitPath };
+    }
+  }
+
+  return { branch: null, status: null, gitPath };
+}
+
 async function getSessionState(transcriptPath, customCwd = null, options = {}) {
   let steps = 0;
   let branch = 'main';
@@ -504,37 +585,56 @@ async function getSessionState(transcriptPath, customCwd = null, options = {}) {
   }
 
   const cwd = customCwd || process.cwd();
+  const display = options?.config?.display || {};
+  const vcsType = options?.agyData?.vcs?.type || null;
+  const isNonGitVcs = Boolean(vcsType && vcsType !== 'git');
+  const showGitBranch = display.showGitBranch !== false;
+  const showGitStatus = display.showGitStatus !== false;
+  let gitStatus = null;
 
-  // Single combined git rev-parse for both hooks path and branch name (with timeout).
+  // Single combined git rev-parse for hooks path (and branch fallback), plus optional working-tree status.
   let hooksDir = path.join(cwd, '.git', 'hooks');
-  try {
-    gitPath = resolveSafeExecutable('git');
-    if (gitPath) {
-      const gitOutput = execFileSync(gitPath, ['rev-parse', '--git-path', 'hooks', '--abbrev-ref', 'HEAD'], {
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-        cwd,
-        timeout: 1000,
-      });
-      const gitLines = gitOutput.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-      if (gitLines[0]) {
-        hooksDir = path.isAbsolute(gitLines[0])
-          ? gitLines[0]
-          : path.resolve(cwd, gitLines[0]);
-      }
-      if (gitLines[1]) {
-        branch = gitLines[1];
-      }
+  if (isNonGitVcs) {
+    branch = null;
+  } else {
+    if (showGitBranch && showGitStatus) {
+      const info = getGitInfo(cwd, { includeStatus: true, vcsType });
+      gitPath = info.gitPath;
+      if (info.branch) branch = info.branch;
+      gitStatus = info.status;
     }
-  } catch (err) {
-    // On an unborn HEAD (fresh `git init` with no commits), git exits 128 on
-    // HEAD after already printing `--git-path hooks` on line 1 of stdout.
-    const partial = typeof err?.stdout === 'string' ? err.stdout : '';
-    const firstLine = partial.split(/\r?\n/).map(s => s.trim()).find(Boolean);
-    if (firstLine && firstLine !== 'HEAD') {
-      hooksDir = path.isAbsolute(firstLine)
-        ? firstLine
-        : path.resolve(cwd, firstLine);
+    try {
+      if (!gitPath) gitPath = resolveSafeExecutable('git');
+      if (gitPath) {
+        const revArgs = gitStatus
+          ? ['rev-parse', '--git-path', 'hooks']
+          : ['rev-parse', '--git-path', 'hooks', '--abbrev-ref', 'HEAD'];
+        const gitOutput = execFileSync(gitPath, revArgs, {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+          cwd,
+          timeout: 1000,
+        });
+        const gitLines = gitOutput.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+        if (gitLines[0]) {
+          hooksDir = path.isAbsolute(gitLines[0])
+            ? gitLines[0]
+            : path.resolve(cwd, gitLines[0]);
+        }
+        if (!gitStatus && gitLines[1]) {
+          branch = gitLines[1];
+        }
+      }
+    } catch (err) {
+      // On an unborn HEAD (fresh `git init` with no commits), git exits 128 on
+      // HEAD after already printing `--git-path hooks` on line 1 of stdout.
+      const partial = typeof err?.stdout === 'string' ? err.stdout : '';
+      const firstLine = partial.split(/\r?\n/).map(s => s.trim()).find(Boolean);
+      if (firstLine && firstLine !== 'HEAD') {
+        hooksDir = path.isAbsolute(firstLine)
+          ? firstLine
+          : path.resolve(cwd, firstLine);
+      }
     }
   }
 
@@ -637,6 +737,7 @@ async function getSessionState(transcriptPath, customCwd = null, options = {}) {
   const state = {
     steps,
     branch,
+    gitStatus,
     memoryFile,
     rulesCount,
     mcpCount,
@@ -747,6 +848,7 @@ function parseAgyQuota(quotaObj) {
 module.exports = {
   getSessionState,
   getActiveAccountEmail,
+  getGitInfo,
   parseAgyInput,
   parseAgyQuota,
   scanBrainTranscriptSteps,

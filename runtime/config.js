@@ -16,6 +16,7 @@ const DEFAULT_CONFIG = {
     showTokenBar: true,
     showBreadcrumbs: true,
     showGitBranch: true,
+    showGitStatus: true,
     showCurrentDir: true,
     breadcrumbCount: 3,
     useNerdFonts: false,

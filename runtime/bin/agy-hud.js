@@ -210,6 +210,8 @@ async function main() {
           skipUsername: !showUsername,
           skipCredentialSubprocess: true,
           fallbackModel: agyData?.model?.id || agyData?.model?.display_name || '',
+          agyData,
+          config,
         }),
         getQuota({
           fast: true,

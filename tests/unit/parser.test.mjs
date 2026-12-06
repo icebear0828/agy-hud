@@ -12,7 +12,7 @@ const testDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hud-test-parser-'
 process.env.AGY_HUD_DATA_DIR = testDataDir;
 
 const require = createRequire(import.meta.url);
-const { getSessionState, getActiveAccountEmail, parseAgyQuota } = require('../../runtime/parser.js');
+const { getSessionState, getActiveAccountEmail, getGitInfo, parseAgyQuota } = require('../../runtime/parser.js');
 
 process.on('exit', () => {
   try {
@@ -761,6 +761,73 @@ test('getSessionState handles large transcripts and detects structured RESOURCE_
     assert.equal(state.steps, 2001);
     assert.equal(state.imageExhausted?.exhausted, true);
     assert.equal(state.imageExhausted?.resetTime, futureReset);
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('getGitInfo parses staged, modified, untracked, detached HEAD, and skips non-git VCS', () => {
+  const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hud-git-status-'));
+  const env = scrubbedGitEnv({
+    GIT_AUTHOR_NAME: 'Test',
+    GIT_AUTHOR_EMAIL: 'test@example.com',
+    GIT_COMMITTER_NAME: 'Test',
+    GIT_COMMITTER_EMAIL: 'test@example.com',
+  });
+
+  try {
+    // Non-git VCS skips git invocation completely
+    const skipped = getGitInfo(repoDir, { includeStatus: true, vcsType: 'jj' });
+    assert.deepEqual(skipped, { branch: null, status: null, gitPath: null });
+
+    const runGit = (args) => {
+      const res = spawnSync('git', args, { cwd: repoDir, encoding: 'utf8', env });
+      assert.equal(res.status, 0, `git ${args.join(' ')} failed: ${res.stderr}`);
+      return res.stdout.trim();
+    };
+
+    runGit(['init', '-b', 'main']);
+    fs.writeFileSync(path.join(repoDir, 'a.txt'), 'v1\n');
+    runGit(['add', 'a.txt']);
+    runGit(['commit', '-m', 'init']);
+
+    withScrubbedGitEnv(() => {
+      const clean = getGitInfo(repoDir, { includeStatus: true });
+      assert.equal(clean.branch, 'main');
+      assert.deepEqual(clean.status, { staged: false, modified: false, untracked: false, ahead: 0, behind: 0 });
+
+      // Untracked + staged + modified
+      fs.writeFileSync(path.join(repoDir, 'untracked.txt'), 'new\n');
+      fs.writeFileSync(path.join(repoDir, 'b.txt'), 'staged\n');
+      runGit(['add', 'b.txt']);
+      fs.writeFileSync(path.join(repoDir, 'a.txt'), 'v2\n');
+
+      const dirty = getGitInfo(repoDir, { includeStatus: true });
+      assert.equal(dirty.branch, 'main');
+      assert.equal(dirty.status.staged, true);
+      assert.equal(dirty.status.modified, true);
+      assert.equal(dirty.status.untracked, true);
+
+      // Detached HEAD
+      const oid = runGit(['rev-parse', '--short=7', 'HEAD']);
+      runGit(['checkout', '--detach', 'HEAD']);
+      const detached = getGitInfo(repoDir, { includeStatus: true });
+      assert.equal(detached.branch, `@${oid}`);
+    });
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('getSessionState omits git branch when agyData.vcs.type is non-git', async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hud-nongit-vcs-'));
+  try {
+    const state = await getSessionState('missing-transcript.jsonl', tempDir, {
+      skipUsername: true,
+      agyData: { vcs: { type: 'jj' } },
+    });
+    assert.equal(state.branch, null);
+    assert.equal(state.gitStatus, null);
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
