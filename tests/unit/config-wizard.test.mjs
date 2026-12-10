@@ -42,7 +42,7 @@ describe('config-wizard / state & menu reducer', () => {
     assert.deepEqual(ws.config.theme, customTheme);
   });
 
-  test('quotaStyle supports table, models, and compact without overwriting models as Table', () => {
+  test('quotaStyle cycles models -> compact -> adaptive -> table -> models without overwriting models as Table', () => {
     const ws = createWizardState({ display: { quotaStyle: 'models' } }, { localExists: false });
     const items = buildMenuItems(ws);
     const quotaItem = items.find(i => i.key === 'quotaStyle');
@@ -52,11 +52,42 @@ describe('config-wizard / state & menu reducer', () => {
     assert.equal(ws.config.display.quotaStyle, 'compact');
     assert.equal(quotaItem.getValue(), 'Compact');
     quotaItem.toggle();
+    assert.equal(ws.config.display.quotaStyle, 'adaptive');
+    assert.equal(quotaItem.getValue(), 'Adaptive');
+    quotaItem.toggle();
     assert.equal(ws.config.display.quotaStyle, 'table');
     assert.equal(quotaItem.getValue(), 'Table');
     quotaItem.toggle();
     assert.equal(ws.config.display.quotaStyle, 'models');
     assert.equal(quotaItem.getValue(), 'Models');
+  });
+
+  test('preserves quotaStyle: adaptive across buildMenuItems and renderWizardScreen without resetting to Table', () => {
+    const ws = createWizardState({
+      language: 'en',
+      display: {
+        quotaStyle: 'adaptive',
+        unicode: false,
+        showModeBadges: false,
+        maxWidth: 120,
+      },
+    }, { localExists: false });
+    const items = buildMenuItems(ws);
+    const quotaItem = items.find(i => i.key === 'quotaStyle');
+    const gitItem = items.find(i => i.key === 'showGit');
+
+    assert.equal(quotaItem.getValue(), 'Adaptive');
+    assert.equal(ws.config.display.quotaStyle, 'adaptive');
+
+    const screen = renderWizardScreen(ws, items).replace(ANSI_RE, '');
+    assert.match(screen, /Quota Display Mode: Adaptive/);
+    assert.doesNotMatch(screen, /Failed to render preview/);
+
+    gitItem.toggle();
+    assert.equal(ws.config.display.quotaStyle, 'adaptive');
+    assert.equal(ws.config.display.showModeBadges, false);
+    assert.equal(ws.config.display.maxWidth, 120);
+    assert.equal(quotaItem.getValue(), 'Adaptive');
   });
 
   test('iconSet supports Auto (detect) and deletes display.unicode when returning to Auto', () => {
@@ -132,6 +163,19 @@ describe('config-wizard / state & menu reducer', () => {
     assert.equal(imgItem.getValue(), 'Disabled');
     imgItem.toggle();
     assert.equal(ws.config.display.showImageQuota, true);
+
+    const gitIdx = items.findIndex(i => i.key === 'showGit');
+    const gitStatusIdx = items.findIndex(i => i.key === 'showGitStatus');
+    assert.equal(gitStatusIdx, gitIdx + 1, 'showGitStatus must appear immediately after showGit');
+    const gitStatusItem = items[gitStatusIdx];
+    assert.equal(gitStatusItem.label, 'Show Git Status');
+    assert.equal(gitStatusItem.getValue(), 'Enabled');
+    gitStatusItem.toggle();
+    assert.equal(ws.config.display.showGitStatus, false);
+    assert.equal(gitStatusItem.getValue(), 'Disabled');
+    gitStatusItem.toggle();
+    assert.equal(ws.config.display.showGitStatus, true);
+    assert.equal(gitStatusItem.getValue(), 'Enabled');
   });
 
   test('applyWizardKey guards missing key, navigates up/down/1-9, toggles, cancels on q/Esc, aborts on Ctrl+C', () => {
@@ -186,7 +230,16 @@ describe('config-wizard / state & menu reducer', () => {
     assert.match(screenAscii, /~ Budget \(Google\): 5h ~\$140\.00\/\$200\.00 \| week ~\$680\.00\/\$800\.00/);
     assert.match(screenAscii, /~ Est \(Gemini 3\.5 Flash\): 5h ~420k\/600k tok \| week ~3\.4M\/4M tok/);
     assert.match(screenAscii, /Image Quota:/);
+    assert.match(screenAscii, /Show Git Status: Enabled/);
+    assert.match(screenAscii, /\[B\] main\+\* \^1/);
     assert.doesNotMatch(screenAscii, /[─▸↑↓]/);
+
+    // Toggling showGitStatus off removes status indicators from live preview
+    ws.config.display.showGitStatus = false;
+    const screenNoGitStatus = renderWizardScreen(ws, items).replace(ANSI_RE, '');
+    assert.match(screenNoGitStatus, /Show Git Status: Disabled/);
+    assert.match(screenNoGitStatus, /\[B\] main \|/);
+    assert.doesNotMatch(screenNoGitStatus, /\[B\] main\+\*/);
 
     // Toggling showQuotaCapacity & showQuotaBudget off removes both lines from live preview
     ws.config.display.showQuotaCapacity = false;

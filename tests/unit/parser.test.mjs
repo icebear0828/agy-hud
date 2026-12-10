@@ -12,7 +12,16 @@ const testDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hud-test-parser-'
 process.env.AGY_HUD_DATA_DIR = testDataDir;
 
 const require = createRequire(import.meta.url);
-const { getSessionState, getActiveAccountEmail, getGitInfo, parseAgyQuota } = require('../../runtime/parser.js');
+const {
+  getSessionState,
+  getActiveAccountEmail,
+  getGitInfo,
+  parseGitStatusPorcelainV2,
+  resolveGitRepoFast,
+  readGitHeadBranchFast,
+  hasCustomHooksPath,
+  parseAgyQuota,
+} = require('../../runtime/parser.js');
 
 process.on('exit', () => {
   try {
@@ -39,13 +48,22 @@ function withScrubbedGitEnv(fn) {
     saved[key] = process.env[key];
     delete process.env[key];
   }
-  try {
-    return fn();
-  } finally {
+  const restore = () => {
     for (const key of GIT_ENV_VARS) {
       if (saved[key] === undefined) delete process.env[key];
       else process.env[key] = saved[key];
     }
+  };
+  try {
+    const result = fn();
+    if (result && typeof result.then === 'function') {
+      return result.finally(restore);
+    }
+    restore();
+    return result;
+  } catch (err) {
+    restore();
+    throw err;
   }
 }
 
@@ -766,8 +784,253 @@ test('getSessionState handles large transcripts and detects structured RESOURCE_
   }
 });
 
-test('getGitInfo parses staged, modified, untracked, detached HEAD, and skips non-git VCS', () => {
-  const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hud-git-status-'));
+test('getSessionState recursively aggregates swarm, invoke_subagent, and depth-2 child transcripts without polluting lastTurn or matching shell output', async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hud-parser-subagents-'));
+  try {
+    const { getModelPricing } = await import('../../runtime/cost.js');
+    const neonRate = getModelPricing('gemini-4-neon-xhigh');
+
+    const brainDir = path.join(tempDir, 'brain');
+    const writeTranscript = (convId, entries) => {
+      const dir = path.join(brainDir, convId, '.system_generated', 'logs');
+      fs.mkdirSync(dir, { recursive: true });
+      const file = path.join(dir, 'transcript.jsonl');
+      fs.writeFileSync(file, entries.map(e => JSON.stringify(e)).join('\n') + '\n');
+      return file;
+    };
+
+    const parentId = '11111111-1111-1111-1111-111111111111';
+    const swarmChildId = '22222222-2222-2222-2222-222222222222';
+    const subagentChildId = '33333333-3333-3333-3333-333333333333';
+    const depth2ChildId = '44444444-4444-4444-4444-444444444444';
+    const decoyShellId = '55555555-5555-5555-5555-555555555555';
+
+    const parentPath = writeTranscript(parentId, [
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        status: 'DONE',
+        created_at: '2026-12-10T03:00:00Z',
+        model: 'gemini-4-neon-xhigh',
+        input_tokens: 10_000,
+        cache_read_tokens: 50_000,
+        output_tokens: 1_000,
+      },
+      {
+        step_index: 2,
+        type: 'GENERIC',
+        source: 'MODEL',
+        status: 'DONE',
+        created_at: '2026-12-10T03:00:05Z',
+        content: `Created At: 2026-12-09T19:00:05-08:00\n{"status":"added","name":"live-core","model":"gemini-4-neon-xhigh","conversation_id":"${swarmChildId}"}`,
+      },
+      {
+        step_index: 3,
+        type: 'GENERIC',
+        source: 'MODEL',
+        status: 'DONE',
+        created_at: '2026-12-10T03:00:06Z',
+        content: `Created At: 2026-12-09T19:00:06-08:00\nCreated the following subagent:\n{\n  "conversationId":  "${subagentChildId}"\n}`,
+      },
+      // Shell command output mentioning a decoy conversation_id must NOT be treated as a child!
+      {
+        step_index: 4,
+        type: 'GENERIC',
+        source: 'MODEL',
+        status: 'DONE',
+        created_at: '2026-12-10T03:00:07Z',
+        content: `Command exited with code 0.\n\nCommand output:\n{"status":"added","conversation_id":"${decoyShellId}"}`,
+      },
+    ]);
+
+    writeTranscript(swarmChildId, [
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        status: 'DONE',
+        created_at: '2026-12-10T03:01:00Z',
+        model: 'gemini-4-neon-xhigh',
+        input_tokens: 20_000,
+        cache_read_tokens: 100_000,
+        output_tokens: 2_000,
+      },
+    ]);
+
+    writeTranscript(subagentChildId, [
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        status: 'DONE',
+        created_at: '2026-12-10T03:02:00Z',
+        model: 'gemini-4-neon-xhigh',
+        input_tokens: 30_000,
+        cache_read_tokens: 200_000,
+        output_tokens: 3_000,
+      },
+      // Depth-2 child (e.g. /boost DeepCoderWorker or swarm helper)
+      {
+        step_index: 2,
+        type: 'GENERIC',
+        source: 'MODEL',
+        status: 'DONE',
+        created_at: '2026-12-10T03:02:10Z',
+        content: `Created the following subagents:\n{\n  "conversationId": "${depth2ChildId}"\n}`,
+      },
+    ]);
+
+    writeTranscript(depth2ChildId, [
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        status: 'DONE',
+        created_at: '2026-12-10T03:03:00Z',
+        model: 'gemini-4-neon-xhigh',
+        input_tokens: 40_000,
+        cache_read_tokens: 300_000,
+        output_tokens: 4_000,
+      },
+    ]);
+
+    writeTranscript(decoyShellId, [
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        status: 'DONE',
+        created_at: '2026-12-10T03:04:00Z',
+        model: 'gemini-4-neon-xhigh',
+        input_tokens: 999_000,
+        cache_read_tokens: 0,
+        output_tokens: 999_000,
+      },
+    ]);
+
+    const state = await getSessionState(parentPath, tempDir, { skipUsername: true });
+    assert.ok(state.transcriptTotals);
+    // Total across parent (10k/50k/1k) + swarm (20k/100k/2k) + subagent (30k/200k/3k) + depth2 (40k/300k/4k)
+    assert.equal(state.transcriptTotals.uncachedIn, 100_000);
+    assert.equal(state.transcriptTotals.cacheRead, 650_000);
+    assert.equal(state.transcriptTotals.out, 10_000);
+    assert.equal(state.transcriptTotals.subagentCount, 3);
+    assert.deepEqual([...state.transcriptTotals.childIds].sort(), [swarmChildId, subagentChildId, depth2ChildId].sort());
+
+    const expectedTotalCost = (100_000 * neonRate.input + 650_000 * neonRate.cacheRead + 10_000 * neonRate.output) / 1e6;
+    const expectedOwnCost = (10_000 * neonRate.input + 50_000 * neonRate.cacheRead + 1_000 * neonRate.output) / 1e6;
+    assert.equal(state.transcriptTotals.costUsd.toFixed(6), expectedTotalCost.toFixed(6));
+    assert.equal(state.transcriptTotals.own.costUsd.toFixed(6), expectedOwnCost.toFixed(6));
+    assert.equal(state.transcriptTotals.own.uncachedIn, 10_000);
+
+    // lastTurn must stay the parent's own last turn (NOT overwritten by child!)
+    assert.deepEqual(state.transcriptTotals.lastTurn, {
+      input_tokens: 10_000,
+      cache_read_input_tokens: 50_000,
+      cache_creation_input_tokens: 0,
+      output_tokens: 1_000,
+    });
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('parseGitStatusPorcelainV2 parses clean, dirty, ahead/behind, detached, unborn, rename, conflict, and CRLF output', () => {
+  // Empty / non-string
+  assert.deepEqual(parseGitStatusPorcelainV2(''), { branch: null, status: null });
+  assert.deepEqual(parseGitStatusPorcelainV2(null), { branch: null, status: null });
+
+  // Clean repo
+  const clean = parseGitStatusPorcelainV2([
+    '# branch.oid 0123456789abcdef0123456789abcdef01234567',
+    '# branch.head main',
+    '# branch.upstream origin/main',
+    '# branch.ab +0 -0',
+    '',
+  ].join('\n'));
+  assert.deepEqual(clean, {
+    branch: 'main',
+    status: { staged: false, modified: false, untracked: false, ahead: 0, behind: 0 },
+  });
+
+  // Staged, modified, untracked, ahead/behind with Windows CRLF
+  const dirtyCrlf = parseGitStatusPorcelainV2([
+    '# branch.oid 0123456789abcdef0123456789abcdef01234567',
+    '# branch.head feat/git-status',
+    '# branch.upstream origin/feat/git-status',
+    '# branch.ab +2 -1',
+    '1 A. N... 000000 100644 100644 0000000000000000000000000000000000000000 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 staged.txt',
+    '1 .M N... 100644 100644 100644 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 mod.txt',
+    '? untracked.txt',
+  ].join('\r\n'));
+  assert.deepEqual(dirtyCrlf, {
+    branch: 'feat/git-status',
+    status: { staged: true, modified: true, untracked: true, ahead: 2, behind: 1 },
+  });
+
+  // Detached HEAD with SHA-1 OID
+  const detachedSha1 = parseGitStatusPorcelainV2([
+    '# branch.oid deadbeef1234567890abcdef1234567890abcdef',
+    '# branch.head (detached)',
+  ].join('\n'));
+  assert.deepEqual(detachedSha1, {
+    branch: '@deadbee',
+    status: { staged: false, modified: false, untracked: false, ahead: 0, behind: 0 },
+  });
+
+  // Detached HEAD with SHA-256 OID
+  const detachedSha256 = parseGitStatusPorcelainV2([
+    '# branch.oid 1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef',
+    '# branch.head (detached)',
+  ].join('\n'));
+  assert.equal(detachedSha256.branch, '@1234567');
+
+  // Detached HEAD without valid OID (e.g. (initial))
+  const detachedInitial = parseGitStatusPorcelainV2([
+    '# branch.oid (initial)',
+    '# branch.head (detached)',
+  ].join('\n'));
+  assert.equal(detachedInitial.branch, 'HEAD');
+
+  // Unborn HEAD (fresh git init, no commits yet)
+  const unborn = parseGitStatusPorcelainV2([
+    '# branch.oid (initial)',
+    '# branch.head main',
+    '? README.md',
+  ].join('\n'));
+  assert.deepEqual(unborn, {
+    branch: 'main',
+    status: { staged: false, modified: false, untracked: true, ahead: 0, behind: 0 },
+  });
+
+  // Rename entry (2 R.)
+  const rename = parseGitStatusPorcelainV2([
+    '# branch.oid 0123456789abcdef0123456789abcdef01234567',
+    '# branch.head main',
+    '2 R. N... 100644 100644 100644 0123456789abcdef0123456789abcdef01234567 0123456789abcdef0123456789abcdef01234567 R100 new.txt\told.txt',
+  ].join('\n'));
+  assert.deepEqual(rename.status, { staged: true, modified: false, untracked: false, ahead: 0, behind: 0 });
+
+  // Unmerged conflict entry (u UU)
+  const conflict = parseGitStatusPorcelainV2([
+    '# branch.oid 0123456789abcdef0123456789abcdef01234567',
+    '# branch.head main',
+    'u UU N... 100644 100644 100644 100644 0123456789abcdef0123456789abcdef01234567 0123456789abcdef0123456789abcdef01234567 0123456789abcdef0123456789abcdef01234567 conflict.txt',
+  ].join('\n'));
+  assert.deepEqual(conflict.status, { staged: true, modified: true, untracked: false, ahead: 0, behind: 0 });
+});
+
+test('getGitInfo handles real temp Git repos (unborn, clean, dirty, ahead/behind bare remote, detached, includeStatus:false, non-git, vcsType, timeout fallback)', () => {
+  const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hud-git-info-'));
+  const nonGitDir = path.join(baseDir, 'non-git');
+  const bareRemote = path.join(baseDir, 'remote.git');
+  const repoDir = path.join(baseDir, 'repo');
+  const peerDir = path.join(baseDir, 'peer');
+  const fakeGitDir = path.join(baseDir, 'fake-git');
+  fs.mkdirSync(nonGitDir, { recursive: true });
+  fs.mkdirSync(repoDir, { recursive: true });
+
   const env = scrubbedGitEnv({
     GIT_AUTHOR_NAME: 'Test',
     GIT_AUTHOR_EMAIL: 'test@example.com',
@@ -775,31 +1038,63 @@ test('getGitInfo parses staged, modified, untracked, detached HEAD, and skips no
     GIT_COMMITTER_EMAIL: 'test@example.com',
   });
 
+  const runGit = (cwd, args) => {
+    const res = spawnSync('git', args, { cwd, encoding: 'utf8', env });
+    assert.equal(res.status, 0, `git ${args.join(' ')} failed: ${res.stderr}`);
+    return res.stdout.trim();
+  };
+
   try {
-    // Non-git VCS skips git invocation completely
-    const skipped = getGitInfo(repoDir, { includeStatus: true, vcsType: 'jj' });
-    assert.deepEqual(skipped, { branch: null, status: null, gitPath: null });
-
-    const runGit = (args) => {
-      const res = spawnSync('git', args, { cwd: repoDir, encoding: 'utf8', env });
-      assert.equal(res.status, 0, `git ${args.join(' ')} failed: ${res.stderr}`);
-      return res.stdout.trim();
-    };
-
-    runGit(['init', '-b', 'main']);
-    fs.writeFileSync(path.join(repoDir, 'a.txt'), 'v1\n');
-    runGit(['add', 'a.txt']);
-    runGit(['commit', '-m', 'init']);
-
     withScrubbedGitEnv(() => {
-      const clean = getGitInfo(repoDir, { includeStatus: true });
+      // 1. Non-git VCS skips git completely (0 subprocesses)
+      let spawnCount = 0;
+      const countingExec = (...args) => {
+        spawnCount += 1;
+        return require('child_process').execFileSync(...args);
+      };
+
+      const skippedVcs = getGitInfo(repoDir, { includeStatus: true, vcsType: 'jj', execFileSync: countingExec });
+      assert.deepEqual(skippedVcs, { branch: null, status: null, gitPath: null, isGitRepo: false });
+      assert.equal(spawnCount, 0);
+
+      // 2. Non-git directory skips git completely (0 subprocesses)
+      const nonGit = getGitInfo(nonGitDir, { includeStatus: true, execFileSync: countingExec });
+      assert.deepEqual(nonGit, { branch: null, status: null, gitPath: null, isGitRepo: false });
+      assert.equal(spawnCount, 0);
+
+      // 3. Unborn HEAD (fresh git init -b main, no commits yet)
+      runGit(repoDir, ['init', '-b', 'main']);
+      fs.writeFileSync(path.join(repoDir, 'a.txt'), 'v1\n');
+      const unborn = getGitInfo(repoDir, { includeStatus: true, execFileSync: countingExec });
+      assert.equal(unborn.isGitRepo, true);
+      assert.equal(unborn.branch, 'main');
+      assert.deepEqual(unborn.status, { staged: false, modified: false, untracked: true, ahead: 0, behind: 0 });
+      assert.equal(spawnCount, 1);
+
+      // 4. Clean repo after initial commit
+      runGit(repoDir, ['add', 'a.txt']);
+      runGit(repoDir, ['commit', '-m', 'init']);
+      spawnCount = 0;
+      const clean = getGitInfo(repoDir, { includeStatus: true, execFileSync: countingExec });
+      assert.equal(clean.isGitRepo, true);
       assert.equal(clean.branch, 'main');
       assert.deepEqual(clean.status, { staged: false, modified: false, untracked: false, ahead: 0, behind: 0 });
+      assert.equal(spawnCount, 1);
 
-      // Untracked + staged + modified
+      // 5. includeStatus: false reads .git/HEAD directly with 0 subprocesses
+      spawnCount = 0;
+      const branchOnly = getGitInfo(repoDir, { includeStatus: false, execFileSync: countingExec });
+      assert.equal(branchOnly.isGitRepo, true);
+      assert.equal(branchOnly.branch, 'main');
+      assert.equal(branchOnly.status, null);
+      assert.equal(branchOnly.gitPath, null);
+      assert.ok(branchOnly.repo?.gitDir);
+      assert.equal(spawnCount, 0);
+
+      // 6. Staged + modified + untracked
       fs.writeFileSync(path.join(repoDir, 'untracked.txt'), 'new\n');
       fs.writeFileSync(path.join(repoDir, 'b.txt'), 'staged\n');
-      runGit(['add', 'b.txt']);
+      runGit(repoDir, ['add', 'b.txt']);
       fs.writeFileSync(path.join(repoDir, 'a.txt'), 'v2\n');
 
       const dirty = getGitInfo(repoDir, { includeStatus: true });
@@ -808,28 +1103,236 @@ test('getGitInfo parses staged, modified, untracked, detached HEAD, and skips no
       assert.equal(dirty.status.modified, true);
       assert.equal(dirty.status.untracked, true);
 
-      // Detached HEAD
-      const oid = runGit(['rev-parse', '--short=7', 'HEAD']);
-      runGit(['checkout', '--detach', 'HEAD']);
+      // Clean working tree before remote ahead/behind setup
+      runGit(repoDir, ['checkout', '--', 'a.txt']);
+      runGit(repoDir, ['reset', 'HEAD', 'b.txt']);
+      fs.unlinkSync(path.join(repoDir, 'b.txt'));
+      fs.unlinkSync(path.join(repoDir, 'untracked.txt'));
+
+      // 7. Ahead/behind against a real local bare remote (+2 ahead, -1 behind)
+      runGit(baseDir, ['init', '--bare', bareRemote]);
+      runGit(repoDir, ['remote', 'add', 'origin', bareRemote]);
+      runGit(repoDir, ['push', '-u', 'origin', 'main']);
+
+      runGit(baseDir, ['clone', bareRemote, peerDir]);
+      runGit(peerDir, ['checkout', 'main']);
+      fs.writeFileSync(path.join(peerDir, 'remote.txt'), 'from remote\n');
+      runGit(peerDir, ['add', 'remote.txt']);
+      runGit(peerDir, ['commit', '-m', 'remote commit']);
+      runGit(peerDir, ['push', 'origin', 'main']);
+
+      fs.writeFileSync(path.join(repoDir, 'local1.txt'), 'c1\n');
+      runGit(repoDir, ['add', 'local1.txt']);
+      runGit(repoDir, ['commit', '-m', 'local 1']);
+      fs.writeFileSync(path.join(repoDir, 'local2.txt'), 'c2\n');
+      runGit(repoDir, ['add', 'local2.txt']);
+      runGit(repoDir, ['commit', '-m', 'local 2']);
+      runGit(repoDir, ['fetch', 'origin']);
+
+      const diverged = getGitInfo(repoDir, { includeStatus: true });
+      assert.equal(diverged.branch, 'main');
+      assert.deepEqual(diverged.status, { staged: false, modified: false, untracked: false, ahead: 2, behind: 1 });
+
+      // 8. Simulated timeout falls back to fast .git/HEAD reader without a second subprocess
+      let timeoutCalls = 0;
+      const timedOut = getGitInfo(repoDir, {
+        includeStatus: true,
+        execFileSync: () => {
+          timeoutCalls += 1;
+          const err = new Error('ETIMEDOUT');
+          err.code = 'ETIMEDOUT';
+          throw err;
+        },
+      });
+      assert.equal(timeoutCalls, 1);
+      assert.equal(timedOut.isGitRepo, true);
+      assert.equal(timedOut.branch, 'main');
+      assert.equal(timedOut.status, null);
+
+      // 9. Detached HEAD (both status and includeStatus: false)
+      const oid = runGit(repoDir, ['rev-parse', '--short=7', 'HEAD']);
+      runGit(repoDir, ['checkout', '--detach', 'HEAD']);
       const detached = getGitInfo(repoDir, { includeStatus: true });
       assert.equal(detached.branch, `@${oid}`);
+      spawnCount = 0;
+      const detachedFast = getGitInfo(repoDir, { includeStatus: false, execFileSync: countingExec });
+      assert.equal(detachedFast.branch, `@${oid}`);
+      assert.equal(detachedFast.status, null);
+      assert.equal(spawnCount, 0);
+
+      // 10. Fake .git fixture directory with HEAD but invalid repo falls back cleanly
+      fs.mkdirSync(path.join(fakeGitDir, '.git'), { recursive: true });
+      fs.writeFileSync(path.join(fakeGitDir, '.git', 'HEAD'), 'ref: refs/heads/feat/fixture\n');
+      const fakeInfo = getGitInfo(fakeGitDir, { includeStatus: true });
+      assert.equal(fakeInfo.branch, 'feat/fixture');
+      assert.equal(fakeInfo.status, null);
     });
   } finally {
-    fs.rmSync(repoDir, { recursive: true, force: true });
+    fs.rmSync(baseDir, { recursive: true, force: true });
   }
 });
 
-test('getSessionState omits git branch when agyData.vcs.type is non-git', async () => {
-  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hud-nongit-vcs-'));
+test('getSessionState skips git for non-git VCS, keeps single-call budget in normal/worktree repos, and supports custom core.hooksPath', async () => {
+  const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hud-session-git-'));
+  const repoDir = path.join(baseDir, 'repo');
+  const worktreeDir = path.join(baseDir, 'wt');
+  const emptyGlobalConfig = path.join(baseDir, 'empty.gitconfig');
+  fs.mkdirSync(repoDir, { recursive: true });
+  fs.writeFileSync(emptyGlobalConfig, '');
+
+  const env = scrubbedGitEnv({
+    GIT_AUTHOR_NAME: 'Test',
+    GIT_AUTHOR_EMAIL: 'test@example.com',
+    GIT_COMMITTER_NAME: 'Test',
+    GIT_COMMITTER_EMAIL: 'test@example.com',
+    GIT_CONFIG_GLOBAL: emptyGlobalConfig,
+  });
+
+  const runGit = (cwd, args) => {
+    const res = spawnSync('git', args, { cwd, encoding: 'utf8', env });
+    assert.equal(res.status, 0, `git ${args.join(' ')} failed: ${res.stderr}`);
+    return res.stdout.trim();
+  };
+
+  const prevGlobalConfig = process.env.GIT_CONFIG_GLOBAL;
+  process.env.GIT_CONFIG_GLOBAL = emptyGlobalConfig;
+
   try {
-    const state = await getSessionState('missing-transcript.jsonl', tempDir, {
-      skipUsername: true,
-      agyData: { vcs: { type: 'jj' } },
+    await withScrubbedGitEnv(async () => {
+      runGit(repoDir, ['init', '-b', 'main']);
+      fs.writeFileSync(path.join(repoDir, 'file.txt'), 'hello\n');
+      runGit(repoDir, ['add', 'file.txt']);
+      runGit(repoDir, ['commit', '-m', 'init']);
+
+      // Add one active hook + one sample in .git/hooks
+      const defaultHooks = path.join(repoDir, '.git', 'hooks');
+      fs.mkdirSync(defaultHooks, { recursive: true });
+      fs.writeFileSync(path.join(defaultHooks, 'pre-commit'), '#!/bin/sh\n');
+      fs.writeFileSync(path.join(defaultHooks, 'post-commit.sample'), '#!/bin/sh\n');
+
+      // 1. Non-git VCS (e.g. jj colocated repo) skips git completely (0 subprocesses)
+      let calls = 0;
+      const countingExec = (...args) => {
+        calls += 1;
+        return require('child_process').execFileSync(...args);
+      };
+      const jjState = await getSessionState('missing-transcript.jsonl', repoDir, {
+        skipUsername: true,
+        agyData: { vcs: { type: 'jj' } },
+        execFileSync: countingExec,
+      });
+      assert.equal(jjState.branch, null);
+      assert.equal(jjState.gitStatus, null);
+      assert.equal(jjState.hooksCount, 0);
+      assert.equal(calls, 0);
+
+      // 2. Normal git repo with showGitStatus: true runs exactly 1 git subprocess (status only, hooks resolved from commonDir)
+      fs.writeFileSync(path.join(repoDir, 'untracked.txt'), 'u\n');
+      calls = 0;
+      const normalState = await getSessionState('missing-transcript.jsonl', repoDir, {
+        skipUsername: true,
+        config: { display: { showGitBranch: true, showGitStatus: true } },
+        execFileSync: countingExec,
+      });
+      assert.equal(normalState.branch, 'main');
+      assert.equal(normalState.gitStatus?.untracked, true);
+      assert.equal(normalState.hooksCount, 1);
+      assert.equal(calls, 1);
+
+      // 3. Normal git repo with showGitStatus: false runs 0 git subprocesses
+      calls = 0;
+      const noStatusState = await getSessionState('missing-transcript.jsonl', repoDir, {
+        skipUsername: true,
+        config: { display: { showGitBranch: true, showGitStatus: false } },
+        execFileSync: countingExec,
+      });
+      assert.equal(noStatusState.branch, 'main');
+      assert.equal(noStatusState.gitStatus, null);
+      assert.equal(noStatusState.hooksCount, 1);
+      assert.equal(calls, 0);
+
+      // 4. Worktree resolves branch, status, and shared commonDir hooks with exactly 1 git subprocess
+      runGit(repoDir, ['worktree', 'add', '-b', 'feat/wt', worktreeDir]);
+      fs.writeFileSync(path.join(worktreeDir, 'file.txt'), 'modified in worktree\n');
+      calls = 0;
+      const wtState = await getSessionState('missing-transcript.jsonl', worktreeDir, {
+        skipUsername: true,
+        config: { display: { showGitBranch: true, showGitStatus: true } },
+        execFileSync: countingExec,
+      });
+      assert.equal(wtState.branch, 'feat/wt');
+      assert.equal(wtState.gitStatus?.modified, true);
+      assert.equal(wtState.hooksCount, 1);
+      assert.equal(calls, 1);
+
+      // 5. Custom core.hooksPath falls back to git rev-parse --git-path hooks
+      const customHooksDir = path.join(repoDir, '.githooks');
+      fs.mkdirSync(customHooksDir, { recursive: true });
+      fs.writeFileSync(path.join(customHooksDir, 'pre-commit'), '#!/bin/sh\n');
+      fs.writeFileSync(path.join(customHooksDir, 'pre-push'), '#!/bin/sh\n');
+      runGit(repoDir, ['config', 'core.hooksPath', '.githooks']);
+      const customHooksState = await getSessionState('missing-transcript.jsonl', repoDir, {
+        skipUsername: true,
+        config: { display: { showGitBranch: true, showGitStatus: true } },
+      });
+      assert.equal(customHooksState.hooksCount, 2);
     });
-    assert.equal(state.branch, null);
-    assert.equal(state.gitStatus, null);
   } finally {
-    fs.rmSync(tempDir, { recursive: true, force: true });
+    if (prevGlobalConfig === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+    else process.env.GIT_CONFIG_GLOBAL = prevGlobalConfig;
+    fs.rmSync(baseDir, { recursive: true, force: true });
+  }
+});
+
+test('resolveGitRepoFast, readGitHeadBranchFast, and hasCustomHooksPath handle env overrides, non-heads refs, worktree configs, and comments', () => {
+  const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hud-git-fast-helpers-'));
+  const fakeGit = path.join(baseDir, 'custom-git-dir');
+  const fakeCommon = path.join(baseDir, 'custom-common-dir');
+  const globalCfg = path.join(baseDir, 'global.gitconfig');
+  fs.mkdirSync(fakeGit, { recursive: true });
+  fs.mkdirSync(fakeCommon, { recursive: true });
+  fs.writeFileSync(globalCfg, '# hooksPath = /ignored-comment\n; hooksPath = /ignored-semicolon\n');
+
+  const prevGitDir = process.env.GIT_DIR;
+  const prevCommonDir = process.env.GIT_COMMON_DIR;
+  const prevGlobalCfg = process.env.GIT_CONFIG_GLOBAL;
+
+  try {
+    // 1. GIT_DIR / GIT_COMMON_DIR env overrides
+    process.env.GIT_DIR = fakeGit;
+    process.env.GIT_COMMON_DIR = fakeCommon;
+    assert.deepEqual(resolveGitRepoFast(baseDir), { gitDir: fakeGit, commonDir: fakeCommon });
+
+    // 2. readGitHeadBranchFast: refs/heads, non-heads ref, SHA-1, SHA-256, missing
+    assert.equal(readGitHeadBranchFast(fakeGit), null);
+    fs.writeFileSync(path.join(fakeGit, 'HEAD'), 'ref: refs/heads/feat/nested/branch\r\n');
+    assert.equal(readGitHeadBranchFast(fakeGit), 'feat/nested/branch');
+    fs.writeFileSync(path.join(fakeGit, 'HEAD'), 'ref: refs/tags/v1.0.0\n');
+    assert.equal(readGitHeadBranchFast(fakeGit), 'refs/tags/v1.0.0');
+    fs.writeFileSync(path.join(fakeGit, 'HEAD'), 'abcdef1234567890abcdef1234567890abcdef12\n');
+    assert.equal(readGitHeadBranchFast(fakeGit), '@abcdef1');
+    fs.writeFileSync(path.join(fakeGit, 'HEAD'), '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n');
+    assert.equal(readGitHeadBranchFast(fakeGit), '@0123456');
+
+    // 3. hasCustomHooksPath ignores comments, detects config.worktree and GIT_CONFIG_GLOBAL
+    process.env.GIT_CONFIG_GLOBAL = globalCfg;
+    assert.equal(hasCustomHooksPath(fakeCommon, fakeGit), false);
+
+    fs.writeFileSync(path.join(fakeGit, 'config.worktree'), '[core]\n\thooksPath = .wt-hooks\n');
+    assert.equal(hasCustomHooksPath(fakeCommon, fakeGit), true);
+    fs.unlinkSync(path.join(fakeGit, 'config.worktree'));
+    assert.equal(hasCustomHooksPath(fakeCommon, fakeGit), false);
+
+    fs.writeFileSync(globalCfg, '[core]\n\thooksPath = ~/.global-hooks\n');
+    assert.equal(hasCustomHooksPath(fakeCommon, fakeGit), true);
+  } finally {
+    if (prevGitDir === undefined) delete process.env.GIT_DIR;
+    else process.env.GIT_DIR = prevGitDir;
+    if (prevCommonDir === undefined) delete process.env.GIT_COMMON_DIR;
+    else process.env.GIT_COMMON_DIR = prevCommonDir;
+    if (prevGlobalCfg === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+    else process.env.GIT_CONFIG_GLOBAL = prevGlobalCfg;
+    fs.rmSync(baseDir, { recursive: true, force: true });
   }
 });
 

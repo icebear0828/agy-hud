@@ -226,8 +226,9 @@ async function main() {
       const stdinProviderQuota = parseAgyQuota(agyData?.quota);
       if (stdinProviderQuota) {
         if (Array.isArray(effectiveQuotaData)) {
-          effectiveQuotaData = enrichModelsWithQuotaSummary(effectiveQuotaData, stdinProviderQuota);
-          effectiveQuotaData.providerQuota = mergeProviderQuota(quotaData.providerQuota, stdinProviderQuota);
+          const mergedProviderQuota = mergeProviderQuota(quotaData.providerQuota, stdinProviderQuota);
+          effectiveQuotaData = enrichModelsWithQuotaSummary(effectiveQuotaData, mergedProviderQuota || stdinProviderQuota);
+          effectiveQuotaData.providerQuota = mergedProviderQuota;
           persistStdinProviderQuota(stdinProviderQuota, tok, cacheSnapshot, effectiveQuotaData);
         }
       }

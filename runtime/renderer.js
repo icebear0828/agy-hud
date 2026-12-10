@@ -13,6 +13,7 @@ const {
   modelIncludesCacheInInput,
   calculateTurnCacheMetrics,
   formatTurnCacheBadge,
+  formatGitStatusSuffix,
   sanitizeTerminalText,
   formatTokens,
   formatDuration,
@@ -23,7 +24,8 @@ const {
   resolveLanguage,
 } = require('./renderer/lang.js');
 const { createQuotaRenderers } = require('./renderer/quota-render.js');
-const { pickCriticalWindow } = require('./quota/models.js');
+const { renderAdaptiveHUD } = require('./renderer/adaptive.js');
+const { pickCriticalWindow, isValidResetTime } = require('./quota/models.js');
 const { getSessionCostUsd, formatUsd } = require('./cost.js');
 const { getCostTotals } = require('./daily-cost.js');
 const { getOutputSpeed } = require('./speed.js');
@@ -158,18 +160,11 @@ function renderHUD(state, agyData, config, quotaData, tierName, updateInfo) {
     if (config.icons.model !== undefined) modelIcon = sanitizeIcon(config.icons.model);
   }
 
-  const formatGitStatusSuffix = (gs) => {
-    if (!showGitStatus || !gs) return '';
-    let flags = '';
-    if (gs.staged) flags += `${green}+${reset}`;
-    if (gs.modified) flags += `${yellow}*${reset}`;
-    if (gs.untracked) flags += `${dim}?${reset}`;
-    const ab = [];
-    if (gs.ahead > 0) ab.push(`${cyan}${unicode ? '↑' : '^'}${gs.ahead}${reset}`);
-    if (gs.behind > 0) ab.push(`${yellow}${unicode ? '↓' : 'v'}${gs.behind}${reset}`);
-    return flags + (ab.length > 0 ? ` ${ab.join('')}` : '');
-  };
-  const gitStatusSuffix = formatGitStatusSuffix(state.gitStatus);
+  const gitStatusSuffix = formatGitStatusSuffix(state.gitStatus, {
+    showGitStatus,
+    unicode,
+    colors: { green, yellow, cyan, dim, reset },
+  });
   const branchName = state.branch === null
     ? ''
     : `${blue}${branchIcon}${sanitizeTerminalText(state.branch || 'unknown', 80)}${reset}${gitStatusSuffix}`;
@@ -236,15 +231,24 @@ function renderHUD(state, agyData, config, quotaData, tierName, updateInfo) {
   }
   // Cost tracking & formatting
   let sevenDayResetAt = null;
-  if (quotaData?.providerQuota?.google?.weekly?.resetTime) {
+  let sevenDayRemainingFraction = null;
+  if (isValidResetTime(quotaData?.providerQuota?.google?.weekly?.resetTime)) {
     sevenDayResetAt = quotaData.providerQuota.google.weekly.resetTime;
+    if (typeof quotaData.providerQuota.google.weekly.remainingFraction === 'number') {
+      sevenDayRemainingFraction = quotaData.providerQuota.google.weekly.remainingFraction;
+    }
   } else if (Array.isArray(quotaData)) {
-    const weeklyQ = quotaData.find(q => q.windows?.weekly?.resetTime);
-    if (weeklyQ) sevenDayResetAt = weeklyQ.windows.weekly.resetTime;
+    const weeklyQ = quotaData.find(q => isValidResetTime(q.windows?.weekly?.resetTime));
+    if (weeklyQ) {
+      sevenDayResetAt = weeklyQ.windows.weekly.resetTime;
+      if (typeof weeklyQ.windows.weekly.remainingFraction === 'number') {
+        sevenDayRemainingFraction = weeklyQ.windows.weekly.remainingFraction;
+      }
+    }
   }
 
   const costTotals = state?.costTotals ?? ((showCost || showDailyCost || showWeeklyCost)
-    ? getCostTotals(agyData, { allowRoutedCost: display.showRoutedCost, sevenDayResetAt }, undefined, state)
+    ? getCostTotals(agyData, { allowRoutedCost: display.showRoutedCost, sevenDayResetAt, sevenDayRemainingFraction }, undefined, state)
     : null);
   const sessionCost = showCost
     ? (costTotals?.sessionUsd ?? getSessionCostUsd(agyData, state, { allowRoutedCost: display.showRoutedCost }))
@@ -378,6 +382,28 @@ function renderHUD(state, agyData, config, quotaData, tierName, updateInfo) {
           quotaSource: state?.quotaSource || 'cache',
         }));
 
+  if (quotaStyle === 'adaptive') {
+    return renderAdaptiveHUD({
+      state, agyData, config, quotaData, updateInfo, display, unicode, useNerd, text,
+      colors: { reset, bold, dim, gray, blue, magenta, yellow, cyan, green, red },
+      thresholds: { warnThresh, critThresh },
+      glyph, nameWidth, divider, createProgressBar, truncateAndPad,
+      flags: {
+        showGitBranch, showGitStatus, showTokenBar, showBreadcrumbs, showCurrentDir, showUsername,
+        showTurnCacheHitRate, showImageQuota, showQuotaCapacity, showQuotaBudget,
+        showCost, showDailyCost, showWeeklyCost, showSpeed,
+        showModeBadges: display.showModeBadges !== false,
+        showRuntimeBadges: display.showRuntimeBadges !== false,
+        compactPlanName: display.compactPlanName !== false,
+      },
+      metrics: {
+        usage, totalInput, ctxPercent, plan, rawModelName, modelName, currentDir, username,
+        costTotals, sessionCost, outputSpeed, turnCacheMetrics, isCacheSmoothApplied,
+        tokenTotal, detailParts, quotaCapacity,
+      },
+    });
+  }
+
   // In compact mode, find current model's quota and append to line 2
   let currentModelQuota = null;
   if (isCompact && quotaData && (quotaData.length > 0 || quotaData.providerQuota)) {
@@ -469,10 +495,12 @@ function renderHUD(state, agyData, config, quotaData, tierName, updateInfo) {
     const pct = formatQuotaPercent(critical.remainingFraction);
     const pctColor = pct <= (1 - critThresh) * 100 ? red : pct <= (1 - warnThresh) * 100 ? yellow : green;
     let timeStr = '';
-    const resetTime = critical.resetTime || currentModelQuota.resetTime;
+    const resetTime = isValidResetTime(critical.resetTime)
+      ? critical.resetTime
+      : (isValidResetTime(currentModelQuota.resetTime) ? currentModelQuota.resetTime : null);
     if (resetTime) {
       const resetMs = new Date(resetTime).getTime();
-      if (Number.isFinite(resetMs)) {
+      if (Number.isFinite(resetMs) && resetMs > 0) {
         const secsLeft = Math.max(0, Math.round((resetMs - Date.now()) / 1000));
         const formatted = formatDuration(secsLeft);
         if (formatted) timeStr = ` ${gray}~${formatted}${reset}`;
@@ -539,7 +567,7 @@ function renderHUD(state, agyData, config, quotaData, tierName, updateInfo) {
       let timeStr = '';
       if (imgQ.resetTime) {
         const resetMs = new Date(imgQ.resetTime).getTime();
-        if (Number.isFinite(resetMs)) {
+        if (Number.isFinite(resetMs) && resetMs > 0) {
           const secsLeft = Math.max(0, Math.round((resetMs - Date.now()) / 1000));
           const formatted = formatDuration(secsLeft);
           if (secsLeft > 0 && formatted) timeStr = ` ${gray}~${formatted}${reset}`;

@@ -278,26 +278,195 @@ function extractStepTokenUsage(entry, fallbackModel) {
   };
 }
 
+const TRANSCRIPT_PARSE_CACHE_MAX = 500;
+const _transcriptParseCache = new Map();
+
+function getCachedTranscriptParse(cacheKey) {
+  return _transcriptParseCache.get(cacheKey) || null;
+}
+
+function setCachedTranscriptParse(cacheKey, value) {
+  if (_transcriptParseCache.size >= TRANSCRIPT_PARSE_CACHE_MAX) {
+    const oldestKey = _transcriptParseCache.keys().next().value;
+    if (oldestKey !== undefined) _transcriptParseCache.delete(oldestKey);
+  }
+  _transcriptParseCache.set(cacheKey, value);
+}
+
+function extractChildIdsFromEntry(entry) {
+  if (!entry || typeof entry !== 'object') return [];
+  if (entry.type !== 'GENERIC' && entry.type !== 'INVOKE_SUBAGENT') return [];
+  if (typeof entry.content !== 'string' || !entry.content) return [];
+  const content = entry.content;
+  if (content.includes('Command exited with code')) return [];
+
+  const isSubagentSpawn = content.includes('Created the following subagent');
+  const isSwarmAdd = /"status"\s*:\s*"added"/.test(content);
+  if (!isSubagentSpawn && !isSwarmAdd) return [];
+
+  const ids = [];
+  const re = /"conversation_?[iI]d"\s*:\s*"([0-9a-fA-F-]{8,})"/g;
+  let m;
+  while ((m = re.exec(content)) !== null) {
+    if (m[1]) ids.push(m[1]);
+  }
+  return ids;
+}
+
+function resolveBrainContext(transcriptPath) {
+  if (typeof transcriptPath !== 'string' || !transcriptPath) return null;
+  const logsDir = path.dirname(transcriptPath);
+  if (path.basename(logsDir) !== 'logs') return null;
+  const sysDir = path.dirname(logsDir);
+  if (path.basename(sysDir) !== '.system_generated') return null;
+  const convDir = path.dirname(sysDir);
+  const convId = path.basename(convDir);
+  const brainDir = path.dirname(convDir);
+  if (!convId || path.basename(brainDir) !== 'brain') return null;
+  return { brainDir, convId };
+}
+
+function addStepToAccum(accum, stepUsage) {
+  accum.stepsWithUsage += 1;
+  accum.uncachedIn += stepUsage.uncachedIn;
+  accum.cacheRead += stepUsage.cacheRead;
+  accum.cacheWrite += stepUsage.cacheWrite;
+  accum.out += stepUsage.out;
+  accum.costUsd += stepUsage.costUsd;
+  accum.steps.push(stepUsage);
+  if (stepUsage.bucket) {
+    if (!accum.byBucket[stepUsage.bucket]) {
+      accum.byBucket[stepUsage.bucket] = {
+        uncachedIn: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        out: 0,
+        costUsd: 0,
+      };
+    }
+    const b = accum.byBucket[stepUsage.bucket];
+    b.uncachedIn += stepUsage.uncachedIn;
+    b.cacheRead += stepUsage.cacheRead;
+    b.cacheWrite += stepUsage.cacheWrite;
+    b.out += stepUsage.out;
+    b.costUsd += stepUsage.costUsd;
+  }
+}
+
+function cloneOwnTotals(accum) {
+  const byBucket = {};
+  for (const [k, v] of Object.entries(accum.byBucket)) {
+    byBucket[k] = { ...v };
+  }
+  return {
+    stepsWithUsage: accum.stepsWithUsage,
+    uncachedIn: accum.uncachedIn,
+    cacheRead: accum.cacheRead,
+    cacheWrite: accum.cacheWrite,
+    out: accum.out,
+    costUsd: accum.costUsd,
+    byBucket,
+    steps: accum.steps.slice(),
+  };
+}
+
+function parseTranscriptUsageFile(transcriptFile, stat = null) {
+  let fileStat = stat;
+  if (!fileStat) {
+    try {
+      fileStat = fs.statSync(transcriptFile);
+    } catch {
+      return null;
+    }
+  }
+
+  const cacheKey = `${transcriptFile}|${fileStat.mtimeMs}|${fileStat.size}`;
+  const cached = getCachedTranscriptParse(cacheKey);
+  if (cached) return cached;
+
+  let raw;
+  try {
+    raw = fs.readFileSync(transcriptFile, 'utf8');
+  } catch {
+    return null;
+  }
+
+  let lastModel = '';
+  let firstTs = null;
+  let lastTs = fileStat.mtimeMs;
+  let totalCostUsd = 0;
+  const steps = [];
+  const childIdSet = new Set();
+
+  for (const line of raw.split('\n')) {
+    if (!line.trim()) continue;
+    const mayHaveTokens = line.includes('tokens');
+    const mayHaveSpawn = line.includes('Created the following subagent') || line.includes('"added"');
+    if (!mayHaveTokens && !mayHaveSpawn && !line.includes('"model"')) continue;
+    try {
+      const parsed = JSON.parse(line);
+      if (typeof parsed.model === 'string' && parsed.model.trim()) {
+        lastModel = parsed.model.trim();
+      }
+      if (mayHaveSpawn) {
+        for (const cid of extractChildIdsFromEntry(parsed)) {
+          childIdSet.add(cid);
+        }
+      }
+      if (mayHaveTokens) {
+        const step = extractStepTokenUsage(parsed, lastModel);
+        if (step) {
+          totalCostUsd += step.costUsd;
+          if (step.ts !== null) {
+            if (firstTs === null || step.ts < firstTs) firstTs = step.ts;
+            if (step.ts > lastTs) lastTs = step.ts;
+          }
+          steps.push(step);
+        }
+      }
+    } catch {}
+  }
+
+  const result = {
+    mtimeMs: fileStat.mtimeMs,
+    size: fileStat.size,
+    firstTs: firstTs ?? fileStat.mtimeMs,
+    lastTs,
+    totalCostUsd,
+    steps,
+    childIds: Array.from(childIdSet),
+  };
+  setCachedTranscriptParse(cacheKey, result);
+  return result;
+}
+
 /**
- * Scan `<rootDir>/brain/<convId>/.system_generated/logs/transcript.jsonl` files
- * modified at or after `minMtimeMs` for one-time ledger migration / cold-start backfill.
+ * Incrementally scan `<rootDir>/brain/<convId>/.system_generated/logs/transcript.jsonl`,
+ * re-reading only files modified at or after `minMtimeMs` whose `(mtimeMs, size)`
+ * changed relative to `existingWatermarks`.
  *
  * @param {string} rootDir
  * @param {number} [minMtimeMs=0]
- * @returns {Array<{ convId: string, lastTs: number, totalCostUsd: number, steps: Array<Object> }>}
+ * @param {Object<string, { mtimeMs?: number, size?: number }>|null} [existingWatermarks=null]
+ * @returns {{ hasBrainDir: boolean, presentConvIds: Set<string>, changed: Array<{ convId: string, mtimeMs: number, size: number, firstTs: number, lastTs: number, totalCostUsd: number, steps: Array<Object> }> }}
  */
-function scanBrainTranscriptSteps(rootDir, minMtimeMs = 0) {
-  if (!rootDir || typeof rootDir !== 'string') return [];
+function scanBrainTranscriptsIncremental(rootDir, minMtimeMs = 0, existingWatermarks = null) {
+  const presentConvIds = new Set();
+  const changed = [];
+  if (!rootDir || typeof rootDir !== 'string') {
+    return { hasBrainDir: false, presentConvIds, changed };
+  }
   const brainDir = path.join(rootDir, 'brain');
   let entries;
   try {
-    if (!fs.existsSync(brainDir)) return [];
+    if (!fs.existsSync(brainDir)) {
+      return { hasBrainDir: false, presentConvIds, changed };
+    }
     entries = fs.readdirSync(brainDir);
   } catch {
-    return [];
+    return { hasBrainDir: false, presentConvIds, changed };
   }
 
-  const results = [];
   for (const convId of entries) {
     const transcriptFile = path.join(brainDir, convId, '.system_generated', 'logs', 'transcript.jsonl');
     let stat;
@@ -306,59 +475,294 @@ function scanBrainTranscriptSteps(rootDir, minMtimeMs = 0) {
     } catch {
       continue;
     }
+    presentConvIds.add(convId);
     if (minMtimeMs > 0 && stat.mtimeMs < minMtimeMs) continue;
 
-    let raw;
-    try {
-      raw = fs.readFileSync(transcriptFile, 'utf8');
-    } catch {
+    const prev = existingWatermarks && typeof existingWatermarks === 'object'
+      ? existingWatermarks[convId]
+      : null;
+    if (prev && prev.mtimeMs === stat.mtimeMs && prev.size === stat.size) {
       continue;
     }
 
-    let lastModel = '';
-    let lastTs = stat.mtimeMs;
-    let totalCostUsd = 0;
-    const steps = [];
+    const parsed = parseTranscriptUsageFile(transcriptFile, stat);
+    if (!parsed || parsed.steps.length === 0) continue;
 
-    for (const line of raw.split('\n')) {
-      if (!line.trim() || !line.includes('tokens')) continue;
-      try {
-        const parsed = JSON.parse(line);
-        if (typeof parsed.model === 'string' && parsed.model.trim()) {
-          lastModel = parsed.model.trim();
-        }
-        const step = extractStepTokenUsage(parsed, lastModel);
-        if (!step) continue;
-        totalCostUsd += step.costUsd;
-        if (step.ts !== null && step.ts > lastTs) lastTs = step.ts;
-        steps.push(step);
-      } catch {}
-    }
-
-    if (steps.length > 0) {
-      results.push({
-        convId,
-        lastTs,
-        totalCostUsd,
-        steps,
-      });
-    }
+    changed.push({
+      convId,
+      mtimeMs: parsed.mtimeMs,
+      size: parsed.size,
+      firstTs: parsed.firstTs,
+      lastTs: parsed.lastTs,
+      totalCostUsd: parsed.totalCostUsd,
+      steps: parsed.steps,
+    });
   }
-  return results;
+
+  return { hasBrainDir: true, presentConvIds, changed };
 }
 
 /**
- * Query Git branch and working-tree status in a single subprocess call using
- * `git --no-optional-locks status --porcelain=v2 --branch`.
- * Skips git entirely when `vcsType` explicitly names a non-git VCS (e.g. `jj`, `hg`).
+ * Scan `<rootDir>/brain/<convId>/.system_generated/logs/transcript.jsonl` files
+ * modified at or after `minMtimeMs` for one-time ledger migration / cold-start backfill.
+ *
+ * @param {string} rootDir
+ * @param {number} [minMtimeMs=0]
+ * @returns {Array<{ convId: string, mtimeMs: number, size: number, firstTs: number, lastTs: number, totalCostUsd: number, steps: Array<Object> }>}
+ */
+function scanBrainTranscriptSteps(rootDir, minMtimeMs = 0) {
+  return scanBrainTranscriptsIncremental(rootDir, minMtimeMs, null).changed;
+}
+
+/**
+ * Pure parser for `git status --porcelain=v2 --branch` stdout.
+ * Handles `\n` and `\r\n`, detached HEAD (`@<7-hex>` or `'HEAD'`), unborn HEAD
+ * (`# branch.oid (initial)`), ahead/behind (`# branch.ab +N -M`), ordinary (`1`),
+ * rename/copy (`2`), unmerged conflict (`u`), and untracked (`?`) entries.
+ *
+ * @param {string} output
+ * @returns {{ branch: string|null, status: { staged: boolean, modified: boolean, untracked: boolean, ahead: number, behind: number }|null }}
+ */
+function parseGitStatusPorcelainV2(output) {
+  if (typeof output !== 'string' || !output) {
+    return { branch: null, status: null };
+  }
+
+  let branch = null;
+  let oid = null;
+  let ahead = 0;
+  let behind = 0;
+  let staged = false;
+  let modified = false;
+  let untracked = false;
+
+  for (const rawLine of output.split(/\r?\n/)) {
+    if (!rawLine) continue;
+    if (rawLine.startsWith('# branch.head ')) {
+      branch = rawLine.slice('# branch.head '.length).trim();
+    } else if (rawLine.startsWith('# branch.oid ')) {
+      oid = rawLine.slice('# branch.oid '.length).trim();
+    } else if (rawLine.startsWith('# branch.ab ')) {
+      const match = /^# branch\.ab \+(\d+)\s+-(\d+)/.exec(rawLine);
+      if (match) {
+        ahead = parseInt(match[1], 10) || 0;
+        behind = parseInt(match[2], 10) || 0;
+      }
+    } else if (rawLine.startsWith('1 ') || rawLine.startsWith('2 ') || rawLine.startsWith('u ')) {
+      const x = rawLine[2];
+      const y = rawLine[3];
+      if (x && x !== '.' && x !== ' ') staged = true;
+      if (y && y !== '.' && y !== ' ') modified = true;
+    } else if (rawLine.startsWith('? ')) {
+      untracked = true;
+    }
+  }
+
+  if (branch === '(detached)') {
+    branch = oid && /^[0-9a-f]{7,64}$/i.test(oid) ? `@${oid.slice(0, 7)}` : 'HEAD';
+  }
+
+  const normalizedBranch = branch || null;
+  return {
+    branch: normalizedBranch,
+    status: normalizedBranch ? { staged, modified, untracked, ahead, behind } : null,
+  };
+}
+
+/**
+ * Resolve `.git` and common directory metadata without spawning a subprocess.
+ * Respects `GIT_DIR` / `GIT_COMMON_DIR` when set; otherwise walks upward from
+ * `path.resolve(cwd)` handling both standard `.git` directories and worktree /
+ * submodule `.git` pointer files (`gitdir: ...`) plus `commondir`.
  *
  * @param {string} cwd
- * @param {{ includeStatus?: boolean, vcsType?: string|null }} [opts]
- * @returns {{ branch: string|null, status: { staged: boolean, modified: boolean, untracked: boolean, ahead: number, behind: number }|null, gitPath: string|null }}
+ * @returns {{ gitDir: string, commonDir: string }|null}
  */
-function getGitInfo(cwd, { includeStatus = true, vcsType = null } = {}) {
-  if (vcsType && vcsType !== 'git') {
-    return { branch: null, status: null, gitPath: null };
+function resolveGitRepoFast(cwd) {
+  const baseDir = path.resolve(cwd || process.cwd());
+  const envGitDir = typeof process.env.GIT_DIR === 'string' ? process.env.GIT_DIR.trim() : '';
+  const envCommonDir = typeof process.env.GIT_COMMON_DIR === 'string' ? process.env.GIT_COMMON_DIR.trim() : '';
+
+  const resolveCommonDir = (gitDir) => {
+    if (envCommonDir) {
+      return path.isAbsolute(envCommonDir) ? envCommonDir : path.resolve(baseDir, envCommonDir);
+    }
+    try {
+      const commonDirFile = path.join(gitDir, 'commondir');
+      if (fs.existsSync(commonDirFile)) {
+        const raw = fs.readFileSync(commonDirFile, 'utf8').trim();
+        if (raw) {
+          return path.isAbsolute(raw) ? raw : path.resolve(gitDir, raw);
+        }
+      }
+    } catch {}
+    return gitDir;
+  };
+
+  if (envGitDir) {
+    const gitDir = path.isAbsolute(envGitDir) ? envGitDir : path.resolve(baseDir, envGitDir);
+    try {
+      if (fs.statSync(gitDir).isDirectory()) {
+        return { gitDir, commonDir: resolveCommonDir(gitDir) };
+      }
+    } catch {}
+    return null;
+  }
+
+  let dir = baseDir;
+  while (true) {
+    const dotGit = path.join(dir, '.git');
+    let stat = null;
+    try {
+      stat = fs.statSync(dotGit);
+    } catch {}
+
+    if (stat) {
+      let gitDir = null;
+      if (stat.isDirectory()) {
+        gitDir = dotGit;
+      } else if (stat.isFile()) {
+        try {
+          const content = fs.readFileSync(dotGit, 'utf8');
+          const match = /^gitdir:\s*(.+)$/im.exec(content);
+          if (match && match[1]) {
+            const target = match[1].trim();
+            const resolved = path.isAbsolute(target) ? target : path.resolve(dir, target);
+            if (fs.statSync(resolved).isDirectory()) {
+              gitDir = resolved;
+            }
+          }
+        } catch {}
+      }
+
+      if (gitDir) {
+        return { gitDir, commonDir: resolveCommonDir(gitDir) };
+      }
+    }
+
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+
+  return null;
+}
+
+/**
+ * Read the current branch or detached OID directly from `<gitDir>/HEAD`
+ * without spawning a git subprocess.
+ *
+ * @param {string} gitDir
+ * @returns {string|null}
+ */
+function readGitHeadBranchFast(gitDir) {
+  if (!gitDir) return null;
+  try {
+    const headPath = path.join(gitDir, 'HEAD');
+    if (!fs.existsSync(headPath)) return null;
+    const head = fs.readFileSync(headPath, 'utf8').trim();
+    if (!head) return null;
+
+    const refMatch = /^ref:\s*(.+)$/i.exec(head);
+    if (refMatch && refMatch[1]) {
+      const refTarget = refMatch[1].trim();
+      if (!refTarget) return null;
+      if (refTarget.startsWith('refs/heads/')) {
+        return refTarget.slice('refs/heads/'.length) || null;
+      }
+      return refTarget;
+    }
+
+    if (/^[0-9a-f]{7,64}$/i.test(head)) {
+      return `@${head.slice(0, 7)}`;
+    }
+  } catch {}
+  return null;
+}
+
+function configFileHasHooksPath(filePath) {
+  if (!filePath) return false;
+  try {
+    if (!fs.existsSync(filePath)) return false;
+    const content = fs.readFileSync(filePath, 'utf8');
+    for (const line of content.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith(';')) continue;
+      if (/\bhooksPath\s*=/i.test(trimmed)) return true;
+    }
+  } catch {}
+  return false;
+}
+
+/**
+ * Check repo-local, worktree-local, and global git configs for `core.hooksPath`
+ * so normal repositories avoid an extra `git rev-parse --git-path hooks` call.
+ *
+ * @param {string} commonDir
+ * @param {string} [gitDir]
+ * @returns {boolean}
+ */
+function hasCustomHooksPath(commonDir, gitDir) {
+  const candidates = [];
+  if (commonDir) candidates.push(path.join(commonDir, 'config'));
+  if (gitDir) candidates.push(path.join(gitDir, 'config.worktree'));
+
+  if (typeof process.env.GIT_CONFIG_GLOBAL === 'string') {
+    const globalOverride = process.env.GIT_CONFIG_GLOBAL.trim();
+    if (globalOverride) candidates.push(globalOverride);
+  } else {
+    const home = process.env.HOME || process.env.USERPROFILE || os.homedir();
+    if (home) candidates.push(path.join(home, '.gitconfig'));
+    const xdgConfigHome = process.env.XDG_CONFIG_HOME || (home ? path.join(home, '.config') : '');
+    if (xdgConfigHome) candidates.push(path.join(xdgConfigHome, 'git', 'config'));
+  }
+
+  for (const filePath of candidates) {
+    if (configFileHasHooksPath(filePath)) return true;
+  }
+  return false;
+}
+
+function isNonGitVcsType(vcsType) {
+  if (!vcsType) return false;
+  if (typeof vcsType === 'string') {
+    const normalized = vcsType.trim().toLowerCase();
+    return Boolean(normalized && normalized !== 'git');
+  }
+  return vcsType !== 'git';
+}
+
+/**
+ * Query Git branch and optional working-tree status while keeping a strict
+ * subprocess budget:
+ * - 0 subprocesses for non-git VCS (`vcsType !== 'git'`)
+ * - 0 subprocesses outside Git repositories
+ * - 0 subprocesses when `includeStatus` is false (reads `.git/HEAD` directly)
+ * - At most 1 subprocess (`git --no-optional-locks status --porcelain=v2 --branch --untracked-files=normal`)
+ *   when `includeStatus` is true, falling back to `.git/HEAD` on error/timeout.
+ *
+ * @param {string} cwd
+ * @param {{ includeStatus?: boolean, vcsType?: string|null, timeoutMs?: number, execFileSync?: Function }} [opts]
+ * @returns {{ branch: string|null, status: { staged: boolean, modified: boolean, untracked: boolean, ahead: number, behind: number }|null, gitPath: string|null, isGitRepo: boolean, repo?: { gitDir: string, commonDir: string } }}
+ */
+function getGitInfo(cwd, { includeStatus = true, vcsType = null, timeoutMs = 500, execFileSync: execFileSyncFn = execFileSync } = {}) {
+  if (isNonGitVcsType(vcsType)) {
+    return { branch: null, status: null, gitPath: null, isGitRepo: false };
+  }
+
+  const repo = resolveGitRepoFast(cwd);
+  if (!repo) {
+    return { branch: null, status: null, gitPath: null, isGitRepo: false };
+  }
+
+  if (!includeStatus) {
+    return {
+      branch: readGitHeadBranchFast(repo.gitDir),
+      status: null,
+      gitPath: null,
+      isGitRepo: true,
+      repo,
+    };
   }
 
   let gitPath = null;
@@ -367,65 +771,44 @@ function getGitInfo(cwd, { includeStatus = true, vcsType = null } = {}) {
   } catch {}
 
   if (!gitPath) {
-    return { branch: null, status: null, gitPath: null };
+    return {
+      branch: readGitHeadBranchFast(repo.gitDir),
+      status: null,
+      gitPath: null,
+      isGitRepo: true,
+      repo,
+    };
   }
 
-  if (includeStatus) {
-    try {
-      const out = execFileSync(
-        gitPath,
-        ['--no-optional-locks', 'status', '--porcelain=v2', '--branch'],
-        {
-          encoding: 'utf8',
-          stdio: ['ignore', 'pipe', 'ignore'],
-          cwd,
-          timeout: 300,
-        }
-      );
-      let branch = null;
-      let oid = null;
-      let ahead = 0;
-      let behind = 0;
-      let staged = false;
-      let modified = false;
-      let untracked = false;
-
-      for (const rawLine of out.split(/\r?\n/)) {
-        if (!rawLine) continue;
-        if (rawLine.startsWith('# branch.head ')) {
-          branch = rawLine.slice('# branch.head '.length).trim();
-        } else if (rawLine.startsWith('# branch.oid ')) {
-          oid = rawLine.slice('# branch.oid '.length).trim();
-        } else if (rawLine.startsWith('# branch.ab ')) {
-          const match = /\+(\d+)\s+-(\d+)/.exec(rawLine);
-          if (match) {
-            ahead = parseInt(match[1], 10) || 0;
-            behind = parseInt(match[2], 10) || 0;
-          }
-        } else if (rawLine.startsWith('1 ') || rawLine.startsWith('2 ') || rawLine.startsWith('u ')) {
-          const x = rawLine[2];
-          const y = rawLine[3];
-          if (x && x !== '.') staged = true;
-          if (y && y !== '.') modified = true;
-        } else if (rawLine.startsWith('? ')) {
-          untracked = true;
-        }
+  try {
+    const out = execFileSyncFn(
+      gitPath,
+      ['--no-optional-locks', 'status', '--porcelain=v2', '--branch', '--untracked-files=normal'],
+      {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        cwd,
+        timeout: timeoutMs,
+        maxBuffer: 2 * 1024 * 1024,
       }
-
-      if (branch === '(detached)') {
-        branch = oid && oid !== '(initial)' ? `@${oid.slice(0, 7)}` : 'HEAD';
-      }
-      return {
-        branch: branch || null,
-        status: branch ? { staged, modified, untracked, ahead, behind } : null,
-        gitPath,
-      };
-    } catch {
-      return { branch: null, status: null, gitPath };
-    }
+    );
+    const parsed = parseGitStatusPorcelainV2(out);
+    return {
+      branch: parsed.branch || readGitHeadBranchFast(repo.gitDir),
+      status: parsed.status,
+      gitPath,
+      isGitRepo: true,
+      repo,
+    };
+  } catch {
+    return {
+      branch: readGitHeadBranchFast(repo.gitDir),
+      status: null,
+      gitPath,
+      isGitRepo: true,
+      repo,
+    };
   }
-
-  return { branch: null, status: null, gitPath };
 }
 
 async function getSessionState(transcriptPath, customCwd = null, options = {}) {
@@ -455,6 +838,7 @@ async function getSessionState(transcriptPath, customCwd = null, options = {}) {
         byBucket: {},
         steps: [],
       };
+      const directChildIds = new Set();
       for (const line of fileContent.split('\n')) {
         if (!line.trim()) continue;
         try {
@@ -475,38 +859,19 @@ async function getSessionState(transcriptPath, customCwd = null, options = {}) {
             }
             lastStepTimeMs = entryTimeMs;
           }
+          const spawned = extractChildIdsFromEntry(entry);
+          for (const cid of spawned) {
+            directChildIds.add(cid);
+          }
           const stepUsage = extractStepTokenUsage(entry, lastSeenModel);
           if (stepUsage) {
-            accum.stepsWithUsage += 1;
-            accum.uncachedIn += stepUsage.uncachedIn;
-            accum.cacheRead += stepUsage.cacheRead;
-            accum.cacheWrite += stepUsage.cacheWrite;
-            accum.out += stepUsage.out;
-            accum.costUsd += stepUsage.costUsd;
+            addStepToAccum(accum, stepUsage);
             accum.lastTurn = {
               input_tokens: stepUsage.uncachedIn,
               cache_read_input_tokens: stepUsage.cacheRead,
               cache_creation_input_tokens: stepUsage.cacheWrite,
               output_tokens: stepUsage.out,
             };
-            accum.steps.push(stepUsage);
-            if (stepUsage.bucket) {
-              if (!accum.byBucket[stepUsage.bucket]) {
-                accum.byBucket[stepUsage.bucket] = {
-                  uncachedIn: 0,
-                  cacheRead: 0,
-                  cacheWrite: 0,
-                  out: 0,
-                  costUsd: 0,
-                };
-              }
-              const b = accum.byBucket[stepUsage.bucket];
-              b.uncachedIn += stepUsage.uncachedIn;
-              b.cacheRead += stepUsage.cacheRead;
-              b.cacheWrite += stepUsage.cacheWrite;
-              b.out += stepUsage.out;
-              b.costUsd += stepUsage.costUsd;
-            }
             if (stepUsage.cacheRead > maxHistoricalCache) {
               maxHistoricalCache = stepUsage.cacheRead;
             }
@@ -576,6 +941,45 @@ async function getSessionState(transcriptPath, customCwd = null, options = {}) {
           // Skip invalid JSON lines
         }
       }
+      if (directChildIds.size > 0) {
+        const brainCtx = resolveBrainContext(transcriptPath);
+        if (brainCtx) {
+          const ownSnapshot = cloneOwnTotals(accum);
+          const visited = new Set([brainCtx.convId]);
+          const queue = [];
+          for (const cid of directChildIds) {
+            if (!visited.has(cid)) {
+              visited.add(cid);
+              queue.push({ id: cid, depth: 1 });
+            }
+          }
+          const discoveredChildren = [];
+          const MAX_SUBAGENT_DEPTH = 5;
+          while (queue.length > 0) {
+            const { id, depth } = queue.shift();
+            const childFile = path.join(brainCtx.brainDir, id, '.system_generated', 'logs', 'transcript.jsonl');
+            const parsedChild = parseTranscriptUsageFile(childFile);
+            if (!parsedChild) continue;
+            discoveredChildren.push(id);
+            for (const st of parsedChild.steps) {
+              addStepToAccum(accum, st);
+            }
+            if (depth < MAX_SUBAGENT_DEPTH && Array.isArray(parsedChild.childIds)) {
+              for (const grandChildId of parsedChild.childIds) {
+                if (!visited.has(grandChildId)) {
+                  visited.add(grandChildId);
+                  queue.push({ id: grandChildId, depth: depth + 1 });
+                }
+              }
+            }
+          }
+          if (discoveredChildren.length > 0) {
+            accum.own = ownSnapshot;
+            accum.childIds = discoveredChildren;
+            accum.subagentCount = discoveredChildren.length;
+          }
+        }
+      }
       if (accum.stepsWithUsage > 0) {
         transcriptTotals = accum;
       }
@@ -587,53 +991,46 @@ async function getSessionState(transcriptPath, customCwd = null, options = {}) {
   const cwd = customCwd || process.cwd();
   const display = options?.config?.display || {};
   const vcsType = options?.agyData?.vcs?.type || null;
-  const isNonGitVcs = Boolean(vcsType && vcsType !== 'git');
+  const isNonGitVcs = isNonGitVcsType(vcsType);
   const showGitBranch = display.showGitBranch !== false;
   const showGitStatus = display.showGitStatus !== false;
+  const execFileSyncFn = typeof options?.execFileSync === 'function' ? options.execFileSync : execFileSync;
   let gitStatus = null;
+  let hooksDir = null;
 
-  // Single combined git rev-parse for hooks path (and branch fallback), plus optional working-tree status.
-  let hooksDir = path.join(cwd, '.git', 'hooks');
   if (isNonGitVcs) {
     branch = null;
+    gitStatus = null;
   } else {
-    if (showGitBranch && showGitStatus) {
-      const info = getGitInfo(cwd, { includeStatus: true, vcsType });
-      gitPath = info.gitPath;
-      if (info.branch) branch = info.branch;
-      gitStatus = info.status;
-    }
-    try {
-      if (!gitPath) gitPath = resolveSafeExecutable('git');
-      if (gitPath) {
-        const revArgs = gitStatus
-          ? ['rev-parse', '--git-path', 'hooks']
-          : ['rev-parse', '--git-path', 'hooks', '--abbrev-ref', 'HEAD'];
-        const gitOutput = execFileSync(gitPath, revArgs, {
-          encoding: 'utf8',
-          stdio: ['ignore', 'pipe', 'ignore'],
-          cwd,
-          timeout: 1000,
-        });
-        const gitLines = gitOutput.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-        if (gitLines[0]) {
-          hooksDir = path.isAbsolute(gitLines[0])
-            ? gitLines[0]
-            : path.resolve(cwd, gitLines[0]);
-        }
-        if (!gitStatus && gitLines[1]) {
-          branch = gitLines[1];
-        }
-      }
-    } catch (err) {
-      // On an unborn HEAD (fresh `git init` with no commits), git exits 128 on
-      // HEAD after already printing `--git-path hooks` on line 1 of stdout.
-      const partial = typeof err?.stdout === 'string' ? err.stdout : '';
-      const firstLine = partial.split(/\r?\n/).map(s => s.trim()).find(Boolean);
-      if (firstLine && firstLine !== 'HEAD') {
-        hooksDir = path.isAbsolute(firstLine)
-          ? firstLine
-          : path.resolve(cwd, firstLine);
+    const info = getGitInfo(cwd, {
+      includeStatus: showGitBranch && showGitStatus,
+      vcsType,
+      execFileSync: execFileSyncFn,
+    });
+    gitPath = info.gitPath;
+    if (info.branch) branch = info.branch;
+    gitStatus = info.status;
+
+    if (info.repo) {
+      hooksDir = path.join(info.repo.commonDir, 'hooks');
+      if (hasCustomHooksPath(info.repo.commonDir, info.repo.gitDir)) {
+        try {
+          if (!gitPath) gitPath = resolveSafeExecutable('git');
+          if (gitPath) {
+            const hooksOut = execFileSyncFn(gitPath, ['rev-parse', '--git-path', 'hooks'], {
+              encoding: 'utf8',
+              stdio: ['ignore', 'pipe', 'ignore'],
+              cwd,
+              timeout: 1000,
+            });
+            const resolvedHooks = String(hooksOut || '').split(/\r?\n/).map(s => s.trim()).find(Boolean);
+            if (resolvedHooks) {
+              hooksDir = path.isAbsolute(resolvedHooks)
+                ? resolvedHooks
+                : path.resolve(cwd, resolvedHooks);
+            }
+          }
+        } catch {}
       }
     }
   }
@@ -693,7 +1090,7 @@ async function getSessionState(transcriptPath, customCwd = null, options = {}) {
 
   // Count git hooks
   let hooksCount = 0;
-  if (fs.existsSync(hooksDir)) {
+  if (hooksDir && fs.existsSync(hooksDir)) {
     try {
       const files = fs.readdirSync(hooksDir);
       const activeHooks = files.filter(f => {
@@ -849,7 +1246,13 @@ module.exports = {
   getSessionState,
   getActiveAccountEmail,
   getGitInfo,
+  parseGitStatusPorcelainV2,
+  resolveGitRepoFast,
+  readGitHeadBranchFast,
+  hasCustomHooksPath,
   parseAgyInput,
   parseAgyQuota,
   scanBrainTranscriptSteps,
+  scanBrainTranscriptsIncremental,
+  extractChildIdsFromEntry,
 };

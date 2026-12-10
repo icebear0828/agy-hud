@@ -12,7 +12,7 @@ const {
   formatDuration,
   formatQuotaPercent,
 } = require('./format.js');
-const { pickCriticalWindow, classifyQuotaWindow, isObservationExpired } = require('../quota/models.js');
+const { pickCriticalWindow, classifyQuotaWindow, isValidResetTime, isObservationExpired } = require('../quota/models.js');
 const { formatUsd } = require('../cost.js');
 
 const ANSI_STRIP_RE = /\x1b\[[0-?]*[ -/]*[@-~]/g;
@@ -24,7 +24,8 @@ const BUCKET_DISPLAY_LABELS = {
 };
 
 /**
- * Estimate visible terminal column width (CJK / wide chars = 2, others = 1).
+ * Estimate visible terminal column width (CJK / wide / emoji chars = 2,
+ * variation selectors / ZWJ = 0, others = 1).
  * @param {string} str
  * @returns {number}
  */
@@ -33,6 +34,9 @@ function visibleColumnWidth(str) {
   let width = 0;
   for (const ch of clean) {
     const code = ch.codePointAt(0);
+    if (code === 0xfe0e || code === 0xfe0f || code === 0x200d) {
+      continue;
+    }
     if (
       (code >= 0x1100 && code <= 0x115f) ||
       (code >= 0x2e80 && code <= 0xa4cf && code !== 0x303f) ||
@@ -41,7 +45,8 @@ function visibleColumnWidth(str) {
       (code >= 0xfe10 && code <= 0xfe19) ||
       (code >= 0xfe30 && code <= 0xfe6f) ||
       (code >= 0xff00 && code <= 0xff60) ||
-      (code >= 0xffe0 && code <= 0xffe6)
+      (code >= 0xffe0 && code <= 0xffe6) ||
+      (code >= 0x1f300 && code <= 0x1faff)
     ) {
       width += 2;
     } else {
@@ -49,6 +54,106 @@ function visibleColumnWidth(str) {
     }
   }
   return width;
+}
+
+function isImageModel(q) {
+  return Boolean((q?.id && q.id.includes('image')) || (q?.displayName && q.displayName.toLowerCase().includes('image')));
+}
+
+/**
+ * Resolve Google, Claude, and Argon 5h/weekly quota windows from model entries
+ * and authoritative providerQuota summaries, preserving resetTime validity and
+ * expiration guards.
+ *
+ * @param {Array|Object|null|undefined} data
+ * @param {number} [now]
+ * @returns {{ Google: { fiveHour: Object|null, weekly: Object|null }, Claude: { fiveHour: Object|null, weekly: Object|null }, Argon: { fiveHour: Object|null, weekly: Object|null } }}
+ */
+function resolveProviderWindows(data, now = Date.now()) {
+  const providerWindows = {
+    Google: { fiveHour: null, weekly: null },
+    Claude: { fiveHour: null, weekly: null },
+    Argon: { fiveHour: null, weekly: null },
+  };
+
+  const normalizeWindow = (win) => (
+    isValidResetTime(win.resetTime) ? win : { ...win, resetTime: null }
+  );
+
+  for (const q of Array.isArray(data) ? data : []) {
+    if (!q || isImageModel(q)) continue;
+    const ident = q.id || q.displayName || '';
+    const isArgon = /argon/i.test(ident);
+    const isGoogle = !isArgon && (q.modelProvider === 'MODEL_PROVIDER_GOOGLE' || /gemini/i.test(ident));
+    const isClaude = q.modelProvider === 'MODEL_PROVIDER_ANTHROPIC' || /claude/i.test(ident) || /gpt/i.test(ident);
+    const key = isArgon ? 'Argon' : isGoogle ? 'Google' : isClaude ? 'Claude' : null;
+    if (!key) continue;
+
+    const hasValidFiveHour = Boolean(q.windows?.fiveHour && !isObservationExpired(q.windows.fiveHour, now));
+    const hasValidWeekly = Boolean(q.windows?.weekly && !isObservationExpired(q.windows.weekly, now));
+
+    if (hasValidFiveHour) {
+      const cur = providerWindows[key].fiveHour;
+      const win = normalizeWindow(q.windows.fiveHour);
+      if (!cur || (win.observedAt || 0) > (cur.observedAt || 0) ||
+          ((win.observedAt || 0) === (cur.observedAt || 0) && win.remainingFraction < cur.remainingFraction)) {
+        providerWindows[key].fiveHour = win;
+      }
+    }
+    if (hasValidWeekly) {
+      const cur = providerWindows[key].weekly;
+      const win = normalizeWindow(q.windows.weekly);
+      if (!cur || (win.observedAt || 0) > (cur.observedAt || 0) ||
+          ((win.observedAt || 0) === (cur.observedAt || 0) && win.remainingFraction < cur.remainingFraction)) {
+        providerWindows[key].weekly = win;
+      }
+    }
+
+    if (q.resetTime && !hasValidFiveHour && !hasValidWeekly) {
+      const winType = classifyQuotaWindow(q.resetTime, now);
+      if (winType === 'fiveHour') {
+        const cur = providerWindows[key].fiveHour;
+        if (!cur || q.remainingFraction < cur.remainingFraction) {
+          providerWindows[key].fiveHour = { remainingFraction: q.remainingFraction, resetTime: q.resetTime };
+        }
+      } else if (winType === 'weekly') {
+        const cur = providerWindows[key].weekly;
+        if (!cur || q.remainingFraction < cur.remainingFraction) {
+          providerWindows[key].weekly = { remainingFraction: q.remainingFraction, resetTime: q.resetTime };
+        }
+      }
+    } else if (!q.resetTime && !q.windows?.fiveHour && !q.windows?.weekly) {
+      if (!providerWindows[key].fiveHour && key !== 'Argon') {
+        providerWindows[key].fiveHour = { remainingFraction: q.remainingFraction, resetTime: null };
+      }
+      if (!providerWindows[key].weekly) {
+        providerWindows[key].weekly = { remainingFraction: q.remainingFraction, resetTime: null };
+      }
+    }
+  }
+
+  // Provider summaries are authoritative and must win over model-derived data,
+  // while preserving non-expired model resetTime when summary omits resetTime.
+  const applyAuthWindow = (currentWin, authWin) => {
+    if (!authWin || isObservationExpired(authWin, now)) return currentWin;
+    const hasAuthReset = isValidResetTime(authWin.resetTime);
+    const hasCurrentReset = isValidResetTime(currentWin?.resetTime) && !isObservationExpired(currentWin, now);
+    if (!hasAuthReset && hasCurrentReset) {
+      return { ...authWin, resetTime: currentWin.resetTime };
+    }
+    return hasAuthReset ? authWin : { ...authWin, resetTime: null };
+  };
+  const pq = data?.providerQuota;
+  if (pq && typeof pq === 'object') {
+    providerWindows.Google.fiveHour = applyAuthWindow(providerWindows.Google.fiveHour, pq.google?.fiveHour);
+    providerWindows.Google.weekly = applyAuthWindow(providerWindows.Google.weekly, pq.google?.weekly);
+    providerWindows.Claude.fiveHour = applyAuthWindow(providerWindows.Claude.fiveHour, pq.claude?.fiveHour);
+    providerWindows.Claude.weekly = applyAuthWindow(providerWindows.Claude.weekly, pq.claude?.weekly);
+    providerWindows.Argon.fiveHour = applyAuthWindow(providerWindows.Argon.fiveHour, pq.argon?.fiveHour);
+    providerWindows.Argon.weekly = applyAuthWindow(providerWindows.Argon.weekly, pq.argon?.weekly);
+  }
+
+  return providerWindows;
 }
 
 function formatCalibratingPercent(fraction) {
@@ -275,10 +380,12 @@ function createQuotaRenderers(ctx) {
     const coloredPct = `${pctColor}${pctStr}${reset}`;
 
     let rawTime = '';
-    const resetTime = critical.resetTime || q.resetTime;
+    const resetTime = isValidResetTime(critical.resetTime)
+      ? critical.resetTime
+      : (isValidResetTime(q.resetTime) ? q.resetTime : null);
     if (resetTime) {
       const resetMs = new Date(resetTime).getTime();
-      if (Number.isFinite(resetMs)) {
+      if (Number.isFinite(resetMs) && resetMs > 0) {
         const secsLeft = Math.max(0, Math.round((resetMs - now) / 1000));
         const formatted = formatDuration(secsLeft);
         if (formatted) rawTime = `~${formatted}`;
@@ -290,84 +397,8 @@ function createQuotaRenderers(ctx) {
     return `${coloredName} ${barPart} ${coloredPct} ${coloredTime}`;
   };
 
-  const isImageModel = (q) => Boolean((q?.id && q.id.includes('image')) || (q?.displayName && q.displayName.toLowerCase().includes('image')));
-
   const renderProviderQuotaTable = (data, now = Date.now()) => {
-    const providerWindows = {
-      Google: { fiveHour: null, weekly: null },
-      Claude: { fiveHour: null, weekly: null },
-      Argon: { fiveHour: null, weekly: null },
-    };
-
-    for (const q of data || []) {
-      if (!q || isImageModel(q)) continue;
-      const isArgon = /argon/i.test(q.id || q.displayName);
-      const isGoogle = !isArgon && (q.modelProvider === 'MODEL_PROVIDER_GOOGLE' || /gemini/i.test(q.id || q.displayName));
-      const isClaude = q.modelProvider === 'MODEL_PROVIDER_ANTHROPIC' || /claude/i.test(q.id || q.displayName) || /gpt/i.test(q.id || q.displayName);
-      const key = isArgon ? 'Argon' : isGoogle ? 'Google' : isClaude ? 'Claude' : null;
-      if (!key) continue;
-
-      const hasValidFiveHour = Boolean(q.windows?.fiveHour && !isObservationExpired(q.windows.fiveHour, now));
-      const hasValidWeekly = Boolean(q.windows?.weekly && !isObservationExpired(q.windows.weekly, now));
-
-      if (hasValidFiveHour) {
-        const cur = providerWindows[key].fiveHour;
-        const win = q.windows.fiveHour;
-        if (!cur || (win.observedAt || 0) > (cur.observedAt || 0) ||
-            ((win.observedAt || 0) === (cur.observedAt || 0) && win.remainingFraction < cur.remainingFraction)) {
-          providerWindows[key].fiveHour = win;
-        }
-      }
-      if (hasValidWeekly) {
-        const cur = providerWindows[key].weekly;
-        const win = q.windows.weekly;
-        if (!cur || (win.observedAt || 0) > (cur.observedAt || 0) ||
-            ((win.observedAt || 0) === (cur.observedAt || 0) && win.remainingFraction < cur.remainingFraction)) {
-          providerWindows[key].weekly = win;
-        }
-      }
-
-      if (q.resetTime && !hasValidFiveHour && !hasValidWeekly) {
-        const winType = classifyQuotaWindow(q.resetTime, now);
-        if (winType === 'fiveHour') {
-          const cur = providerWindows[key].fiveHour;
-          if (!cur || q.remainingFraction < cur.remainingFraction) {
-            providerWindows[key].fiveHour = { remainingFraction: q.remainingFraction, resetTime: q.resetTime };
-          }
-        } else if (winType === 'weekly') {
-          const cur = providerWindows[key].weekly;
-          if (!cur || q.remainingFraction < cur.remainingFraction) {
-            providerWindows[key].weekly = { remainingFraction: q.remainingFraction, resetTime: q.resetTime };
-          }
-        }
-      } else if (!q.resetTime && !q.windows?.fiveHour && !q.windows?.weekly) {
-        if (!providerWindows[key].fiveHour && key !== 'Argon') {
-          providerWindows[key].fiveHour = { remainingFraction: q.remainingFraction, resetTime: null };
-        }
-        if (!providerWindows[key].weekly) {
-          providerWindows[key].weekly = { remainingFraction: q.remainingFraction, resetTime: null };
-        }
-      }
-    }
-
-    // Provider summaries are authoritative and must win over model-derived data,
-    // while preserving non-expired model resetTime when summary omits resetTime.
-    const applyAuthWindow = (currentWin, authWin) => {
-      if (!authWin || isObservationExpired(authWin, now)) return currentWin;
-      if (!authWin.resetTime && currentWin?.resetTime && !isObservationExpired(currentWin, now)) {
-        return { ...authWin, resetTime: currentWin.resetTime };
-      }
-      return authWin;
-    };
-    const pq = data?.providerQuota;
-    if (pq && typeof pq === 'object') {
-      providerWindows.Google.fiveHour = applyAuthWindow(providerWindows.Google.fiveHour, pq.google?.fiveHour);
-      providerWindows.Google.weekly = applyAuthWindow(providerWindows.Google.weekly, pq.google?.weekly);
-      providerWindows.Claude.fiveHour = applyAuthWindow(providerWindows.Claude.fiveHour, pq.claude?.fiveHour);
-      providerWindows.Claude.weekly = applyAuthWindow(providerWindows.Claude.weekly, pq.claude?.weekly);
-      providerWindows.Argon.fiveHour = applyAuthWindow(providerWindows.Argon.fiveHour, pq.argon?.fiveHour);
-      providerWindows.Argon.weekly = applyAuthWindow(providerWindows.Argon.weekly, pq.argon?.weekly);
-    }
+    const providerWindows = resolveProviderWindows(data, now);
 
     const renderWindowItem = (label, win) => {
       const targetWin = win || { remainingFraction: 1.0, resetTime: null };
@@ -387,7 +418,7 @@ function createQuotaRenderers(ctx) {
       let rawTime = '';
       if (targetWin.resetTime) {
         const resetMs = new Date(targetWin.resetTime).getTime();
-        if (Number.isFinite(resetMs)) {
+        if (Number.isFinite(resetMs) && resetMs > 0) {
           const secsLeft = Math.max(0, Math.round((resetMs - now) / 1000));
           const formatted = formatDuration(secsLeft);
           if (formatted) rawTime = `~${formatted}`;
@@ -476,8 +507,10 @@ function createQuotaRenderers(ctx) {
 }
 
 module.exports = {
+  ANSI_STRIP_RE,
   createQuotaRenderers,
   renderQuotaBudgetLine,
   renderQuotaCapacityLine,
+  resolveProviderWindows,
   visibleColumnWidth,
 };

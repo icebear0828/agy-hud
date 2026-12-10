@@ -1,6 +1,13 @@
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { quotaModule } from './_helpers/quota-test-utils.mjs';
+import modelsModule from '../../runtime/quota/models.js';
+
+const {
+  isValidResetTime,
+  isObservationExpired,
+  pruneExpiredWindows,
+} = modelsModule;
 
 const {
   normalizeQuotaModels,
@@ -349,6 +356,54 @@ describe('quota / models', () => {
       assert.equal(pickCriticalWindow({ weekly }).window, 'weekly');
       assert.equal(pickCriticalWindow({}), null);
       assert.equal(pickCriticalWindow(null), null);
+    });
+
+    test('treats Go/Protobuf zero-epoch resetTime (1970-01-01 / 0001-01-01) as idle rather than expired', () => {
+      const now = Date.parse('2026-05-20T20:00:00Z');
+      const unixZero = { remainingFraction: 1, resetTime: '1970-01-01T00:00:00Z', observedAt: now };
+      const goZero = { remainingFraction: 1, resetTime: '0001-01-01T00:00:00Z', observedAt: now };
+      const realExpired = { remainingFraction: 0.1, resetTime: '2026-05-20T19:00:00Z', observedAt: now - 3600_000 };
+
+      assert.equal(isObservationExpired(unixZero, now), false);
+      assert.equal(isObservationExpired(goZero, now), false);
+      assert.equal(isObservationExpired(realExpired, now), true);
+
+      const pruned = pruneExpiredWindows({ fiveHour: unixZero, weekly: realExpired }, now);
+      assert.deepEqual(pruned.fiveHour, unixZero);
+      assert.equal(pruned.weekly, undefined);
+
+      const picked = pickCriticalWindow({ fiveHour: unixZero, weekly: goZero }, now);
+      assert.ok(picked);
+      assert.equal(picked.remainingFraction, 1);
+    });
+
+    test('isValidResetTime rejects zero-epoch and invalid timestamps and normalizeQuotaModels treats zero-epoch as idle', () => {
+      assert.equal(isValidResetTime('2026-05-20T20:00:00Z'), true);
+      assert.equal(isValidResetTime('1970-01-01T00:00:00Z'), false);
+      assert.equal(isValidResetTime('0001-01-01T00:00:00Z'), false);
+      assert.equal(isValidResetTime(null), false);
+      assert.equal(isValidResetTime(''), false);
+      assert.equal(isValidResetTime('not-a-date'), false);
+
+      const now = Date.parse('2026-05-20T20:00:00Z');
+      const normalized = normalizeQuotaModels(
+        {
+          'idle-zero': {
+            displayName: 'Idle Zero',
+            quotaInfo: { resetTime: '1970-01-01T00:00:00Z' },
+          },
+          'idle-go-zero': {
+            displayName: 'Idle Go Zero',
+            quotaInfo: { remainingFraction: 1, resetTime: '0001-01-01T00:00:00Z' },
+          },
+        },
+        ['idle-zero', 'idle-go-zero'],
+        now
+      );
+      assert.equal(normalized[0].remainingFraction, 1, 'unset remainingFraction with zero-epoch resetTime must be treated as idle (1), not depleted (0)');
+      assert.equal(normalized[0].resetTime, null);
+      assert.equal(normalized[1].remainingFraction, 1);
+      assert.equal(normalized[1].resetTime, null);
     });
   });
 });

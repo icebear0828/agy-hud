@@ -507,5 +507,31 @@ describe('quota / cloud', () => {
       const models = [{ id: 'm1' }];
       assert.equal(enrichModelsWithQuotaSummary(models, null), models);
     });
+
+    test('ignores zero-epoch resetTime when enriching models from provider summary', () => {
+      const now = Date.parse('2026-09-03T12:00:00Z');
+      const futureReset = '2026-09-03T17:00:00Z';
+      const models = [
+        {
+          id: 'gemini-4-neon',
+          modelProvider: 'MODEL_PROVIDER_GOOGLE',
+          windows: {
+            fiveHour: { remainingFraction: 0.8, resetTime: futureReset, observedAt: now - 1000 },
+            weekly: { remainingFraction: 1, resetTime: '1970-01-01T00:00:00Z', observedAt: now - 1000 },
+          },
+        },
+      ];
+      const summary = {
+        google: {
+          fiveHour: { remainingFraction: 0.75, resetTime: '1970-01-01T00:00:00Z' },
+          weekly: { remainingFraction: 1.0, resetTime: '0001-01-01T00:00:00Z' },
+        },
+      };
+      const enriched = enrichModelsWithQuotaSummary(models, summary, now);
+      assert.equal(enriched[0].windows.fiveHour.remainingFraction, 0.75);
+      assert.equal(enriched[0].windows.fiveHour.resetTime, futureReset, 'valid model resetTime must be preserved over zero-epoch summary resetTime');
+      assert.equal(enriched[0].windows.weekly.remainingFraction, 1.0);
+      assert.equal(enriched[0].windows.weekly.resetTime, null, 'zero-epoch resetTime must not be retained on weekly window');
+    });
   });
 });

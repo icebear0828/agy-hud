@@ -29,6 +29,7 @@ const RUNTIME_FILES = [
   'runtime/quota/models.js',
   'runtime/quota/token.js',
   'runtime/renderer.js',
+  'runtime/renderer/adaptive.js',
   'runtime/renderer/format.js',
   'runtime/renderer/lang.js',
   'runtime/renderer/quota-render.js',
