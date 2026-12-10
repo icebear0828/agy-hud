@@ -2,11 +2,16 @@ import { describe, test } from 'node:test';
 import assert from 'node:assert';
 import { abbreviateDisplayName, compactModelName, formatQuotaPercent } from '../../runtime/renderer.js';
 import {
+  extractModelFamilyAndTier,
   formatAddedDirEntries,
   formatAddedDirsInline,
   formatDuration,
   formatGitStatusSuffix,
+  formatOrchestratorBadge,
   formatPlanLabel,
+  isOrchestratorModel,
+  isOrchestratorModelName,
+  resolveOrchestratorActiveRole,
   stripGeminiPrefix,
   truncateText,
 } from '../../runtime/renderer/format.js';
@@ -223,6 +228,278 @@ describe('renderer / format helpers', () => {
 
       assert.equal(formatAddedDirsInline(entries, { maxAddedDirs: 0 }), '');
       assert.equal(formatAddedDirsInline([], { maxAddedDirs: 2 }), '');
+    });
+  });
+
+  describe('Orchestrator model detection and badge formatting', () => {
+    const stripAnsi = (str) => String(str || '').replace(/\x1b\[[0-9;]*m/g, '');
+
+    test('isOrchestratorModelName and isOrchestratorModel detect display names and composite internal IDs', () => {
+      assert.equal(isOrchestratorModelName('Orchestrator (Neon)'), true);
+      assert.equal(isOrchestratorModelName('orchestrator'), true);
+      assert.equal(isOrchestratorModelName('gemini-pro-orchestrator-neon'), true);
+      assert.equal(isOrchestratorModelName('gemini_orchestrator_neon'), true);
+      assert.equal(isOrchestratorModelName('Gemini 4 Neon (XHigh)'), false);
+      assert.equal(isOrchestratorModelName('notorchestrator'), false);
+      assert.equal(isOrchestratorModelName(''), false);
+
+      assert.equal(isOrchestratorModel({ id: 'gemini-pro-orchestrator-neon' }), true);
+      assert.equal(isOrchestratorModel({ display_name: 'Orchestrator (Neon)', id: 'gemini-4-neon' }), true);
+      assert.equal(isOrchestratorModel({ display_name: 'Gemini 4 Neon (XHigh)', id: 'gemini-4-neon' }), false);
+      assert.equal(isOrchestratorModel(null, 'gemini-pro-orchestrator-neon'), true);
+    });
+
+    test('resolveOrchestratorActiveRole uses exact -> display -> unambiguous substring -> family+tier -> family matching', () => {
+      // Exact match for planner & executor
+      assert.equal(
+        resolveOrchestratorActiveRole('Gemini 4 Neon (XHigh)', 'Gemini 4 Hydrogen (High)', 'gemini-4-neon-xhigh'),
+        'planner'
+      );
+      assert.equal(
+        resolveOrchestratorActiveRole('Gemini 4 Neon (XHigh)', 'Gemini 4 Hydrogen (High)', 'gemini-4-hydrogen-high'),
+        'executor'
+      );
+
+      // Prefix/substring trap: planner is a prefix of executor, executor exact & suffixed matches must win
+      assert.equal(
+        resolveOrchestratorActiveRole('Claude Sonnet 4.6', 'Claude Sonnet 4.6 (Thinking)', 'claude-sonnet-4-6-thinking'),
+        'executor'
+      );
+      assert.equal(
+        resolveOrchestratorActiveRole('Claude Sonnet 4.6', 'Claude Sonnet 4.6 (Thinking)', 'claude-sonnet-4-6-thinking-20260501'),
+        'executor'
+      );
+      assert.equal(
+        resolveOrchestratorActiveRole('Claude Sonnet 4.6', 'Claude Sonnet 4.6 (Thinking)', 'claude-sonnet-4-6'),
+        'planner'
+      );
+
+      // Ambiguous short ID matching both roles must return null instead of picking planner
+      assert.equal(
+        resolveOrchestratorActiveRole('Claude Sonnet 4.6 (High)', 'Claude Sonnet 4.6 (Low)', 'claude-sonnet-4-6'),
+        null
+      );
+      assert.equal(
+        resolveOrchestratorActiveRole('Gemini 4 Argon (XHigh)', 'Gemini 4 Argon (Medium)', 'gemini-4-argon'),
+        null
+      );
+
+      // Conflicting explicit tier must NOT fall through to Pass 2/5 matches
+      assert.equal(
+        resolveOrchestratorActiveRole('Gemini 3.1 Pro (High)', 'Gemini 3.5 Flash (High)', 'gemini-3.1-pro-low'),
+        null
+      );
+      assert.equal(
+        resolveOrchestratorActiveRole('Claude Sonnet 4.6', 'Claude Sonnet 4.6 (High)', 'claude-sonnet-4-6-low'),
+        null
+      );
+      assert.equal(
+        resolveOrchestratorActiveRole('Gemini 3.5 Flash (Medium)', 'Gemini 3.5 Flash (Low)', 'Gemini 3.5 Flash (Minimal)'),
+        null
+      );
+      assert.equal(
+        resolveOrchestratorActiveRole('GPT-OSS 120B (High)', 'Gemini 3.5 Flash (Low)', 'GPT-OSS 120B (Low)'),
+        null
+      );
+
+      // Overlapping-prefix distinct families, variants & versions (Flash vs Flash Lite, GPT-5 vs GPT-5 Mini, 3.8 vs 3.5)
+      assert.equal(
+        resolveOrchestratorActiveRole('Gemini 3.5 Flash', 'Gemini 3.5 Flash Lite', 'Gemini 3.5 Flash Lite (Low)'),
+        'executor'
+      );
+      assert.equal(
+        resolveOrchestratorActiveRole('Gemini 3.5 Flash', 'Gemini 3.5 Flash Lite (Low)', 'gemini-3.5-flash-lite'),
+        'executor'
+      );
+      assert.equal(
+        resolveOrchestratorActiveRole('Gemini 3.5 Flash', 'Gemini 3.8 Flash Lite (Low)', 'gemini-3.5-flash-lite'),
+        null
+      );
+      assert.equal(
+        resolveOrchestratorActiveRole('Gemini 3.8 Flash (Low)', 'Gemini 3.5 Flash', 'gemini-3.5-flash-low'),
+        'executor'
+      );
+      assert.equal(
+        resolveOrchestratorActiveRole('GPT-5', 'GPT-5 Mini', 'gpt-5-mini-20260501'),
+        'executor'
+      );
+      assert.equal(
+        resolveOrchestratorActiveRole('GPT-5 (High)', 'GPT-5 Mini', 'gpt-5-mini-high'),
+        'executor'
+      );
+      assert.equal(
+        resolveOrchestratorActiveRole('GPT-5', 'GPT-5 Mini (High)', 'gpt-5-mini-20260501'),
+        'executor'
+      );
+
+      // Arbitrary non-token character substrings must never match
+      assert.equal(
+        resolveOrchestratorActiveRole('Gemini 4 Neon (XHigh)', 'Gemini 4 Hydrogen (High)', 'on'),
+        null
+      );
+      assert.equal(
+        resolveOrchestratorActiveRole('Gemini 4 Neon (XHigh)', 'Gemini 4 Hydrogen (High)', 'gen'),
+        null
+      );
+
+      // Distinct low vs extra-low vs minimal tiers
+      assert.equal(
+        resolveOrchestratorActiveRole('Gemini 3.1 Pro (Low)', 'Gemini 3.1 Pro (Extra-Low)', 'gemini-pro-extra-low'),
+        'executor'
+      );
+      assert.deepEqual(extractModelFamilyAndTier('Gemini 3.1 Pro (Extra-Low)'), { family: 'pro', version: '3.1', tier: 'extra-low' });
+      assert.deepEqual(extractModelFamilyAndTier('Gemini 3.1 Pro (Minimal)'), { family: 'pro', version: '3.1', tier: 'minimal' });
+
+      // ANSI/OSC escapes are stripped before role matching and identical-role detection
+      assert.equal(
+        resolveOrchestratorActiveRole('\x1b[31mGemini 4 Neon (XHigh)\x1b[0m', 'Gemini 4 Hydrogen (High)', 'gemini-4-neon-xhigh'),
+        'planner'
+      );
+      assert.equal(
+        resolveOrchestratorActiveRole('\x1b[31mGemini 4 Neon (XHigh)\x1b[0m', 'Gemini 4 Neon (XHigh)', 'gemini-4-neon-xhigh'),
+        null
+      );
+
+      // Non-substring internal agent aliases match via family/tier helpers
+      assert.equal(
+        resolveOrchestratorActiveRole('Gemini 3.1 Pro (High)', 'Gemini 3.5 Flash (High)', 'gemini-pro-agent'),
+        'planner'
+      );
+      assert.equal(
+        resolveOrchestratorActiveRole('Gemini 3.1 Pro (High)', 'Gemini 3.5 Flash (High)', 'gemini-3-flash-agent'),
+        'executor'
+      );
+      assert.equal(
+        resolveOrchestratorActiveRole('Gemini 4 Neon (XHigh)', 'Gemini 4 Hydrogen (High)', 'gemini-pro-orchestrator-neon'),
+        'planner'
+      );
+      assert.equal(
+        resolveOrchestratorActiveRole('Gemini 3.1 Pro (High)', 'Gemini 3.1 Pro (Low)', 'gemini-pro-agent'),
+        null
+      );
+      assert.equal(
+        resolveOrchestratorActiveRole('Gemini 3.1 Pro (High)', 'Gemini 3.1 Pro (Low)', 'gemini-pro-high'),
+        'planner'
+      );
+
+      // Identical planner === executor never highlights either side
+      assert.equal(
+        resolveOrchestratorActiveRole('Gemini 4 Neon (XHigh)', 'Gemini 4 Neon (XHigh)', 'gemini-4-neon-xhigh'),
+        null
+      );
+      assert.deepEqual(extractModelFamilyAndTier('Gemini 3.5 Flash Lite (Low)'), { family: 'flash-lite', version: '3.5', tier: 'low' });
+    });
+
+    test('formatOrchestratorBadge renders planner active, executor active, fallback, single-sided, identical, and sanitized badges consistently', () => {
+      const green = '\x1b[32m';
+      const dim = '\x1b[2m';
+      const reset = '\x1b[0m';
+      const orch = { planner: 'Gemini 4 Neon (XHigh)', executor: 'Gemini 4 Hydrogen (High)' };
+
+      // Planner active: planner bright, arrow default-color dim, executor explicitly color+dim
+      const plannerActive = formatOrchestratorBadge({
+        orchestrator: orch,
+        lastModel: 'gemini-4-neon-xhigh',
+        unicode: true,
+        compactEffort: false,
+        color: green,
+        dim,
+        reset,
+      });
+      assert.equal(stripAnsi(plannerActive), '[Neon ◑ xhigh → Hydrogen ◑ high]');
+      assert.equal(
+        plannerActive,
+        `${green}[Neon ◑ xhigh${reset}${dim} → ${reset}${green}${dim}Hydrogen ◑ high${reset}${green}]${reset}`
+      );
+
+      // Executor active: planner explicitly color+dim, arrow default-color dim, executor bright
+      const executorActive = formatOrchestratorBadge({
+        orchestrator: orch,
+        lastModel: 'gemini-4-hydrogen-high',
+        unicode: true,
+        compactEffort: false,
+        color: green,
+        dim,
+        reset,
+      });
+      assert.equal(stripAnsi(executorActive), '[Neon ◑ xhigh → Hydrogen ◑ high]');
+      assert.equal(
+        executorActive,
+        `${green}[${reset}${green}${dim}Neon ◑ xhigh${reset}${dim} → ${reset}${green}Hydrogen ◑ high]${reset}`
+      );
+
+      // Fallback (no active role / ambiguous): arrow still uses default-color dim, both sides bright
+      const fallback = formatOrchestratorBadge({
+        orchestrator: orch,
+        lastModel: null,
+        unicode: true,
+        compactEffort: false,
+        color: green,
+        dim,
+        reset,
+      });
+      assert.equal(
+        fallback,
+        `${green}[Neon ◑ xhigh${reset}${dim} → ${reset}${green}Hydrogen ◑ high]${reset}`
+      );
+
+      // Identical planner === executor: no side dimmed
+      const identical = formatOrchestratorBadge({
+        orchestrator: { planner: 'Gemini 4 Neon (XHigh)', executor: 'Gemini 4 Neon (XHigh)' },
+        lastModel: 'gemini-4-neon-xhigh',
+        unicode: false,
+        compactEffort: true,
+        color: green,
+        dim,
+        reset,
+      });
+      assert.equal(stripAnsi(identical), '[Neon(xh)->Neon(xh)]');
+      assert.equal(
+        identical,
+        `${green}[Neon(xh)${reset}${dim}->${reset}${green}Neon(xh)]${reset}`
+      );
+
+      // Single-sided configs
+      const plannerOnly = formatOrchestratorBadge({
+        orchestrator: { planner: 'Claude Opus 4.6 (Thinking)', executor: null },
+        unicode: true,
+        color: green,
+        dim,
+        reset,
+      });
+      assert.equal(stripAnsi(plannerOnly), '[Opus 4.6 ◑ thinking]');
+
+      const executorOnly = formatOrchestratorBadge({
+        orchestrator: { planner: null, executor: 'Gemini 3.5 Flash (Low)' },
+        unicode: false,
+        compactEffort: true,
+        color: green,
+        dim,
+        reset,
+      });
+      assert.equal(stripAnsi(executorOnly), '[3.5 Flash(l)]');
+
+      // ANSI / OSC injection sanitization
+      const sanitized = formatOrchestratorBadge({
+        orchestrator: {
+          planner: '\x1b]0;pwn\x07\x1b[31mGemini 4 Neon (XHigh)\x1b[0m',
+          executor: 'Gemini 4 Hydrogen\x1b[2J (High)\r\n',
+        },
+        lastModel: 'gemini-4-hydrogen-high',
+        unicode: false,
+        compactEffort: false,
+        color: green,
+        dim,
+        reset,
+      });
+      assert.equal(stripAnsi(sanitized), '[Neon xhigh -> Hydrogen high]');
+      assert.doesNotMatch(sanitized, /\x1b\]0;|pwn|\x1b\[2J|[\r\n]/);
+
+      // All-escape inputs return null instead of empty brackets
+      assert.equal(
+        formatOrchestratorBadge({ orchestrator: { planner: '\x1b[31m', executor: '\x1b]0;x\x07' } }),
+        null
+      );
     });
   });
 

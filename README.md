@@ -226,6 +226,7 @@ Run `node ~/.gemini/antigravity-cli/agy-hud-runtime/runtime/bin/agy-hud.js --con
     "username": "",
     "showQuotaBudget": true,
     "showQuotaCapacity": true,
+    "showOrchestratorModels": true,
     "showTurnCacheHitRate": false,
     "showImageQuota": false,
     "showModeBadges": true,
@@ -267,6 +268,7 @@ Run `node ~/.gemini/antigravity-cli/agy-hud-runtime/runtime/bin/agy-hud.js --con
   - `username`: Custom label overriding the resolved active account email/username.
   - `showQuotaBudget`: Whether to display 5h & weekly available/total USD quota budget (`≈ Budget`, default `true`), invariant across model switches.
   - `showQuotaCapacity`: Whether to display 5h & weekly token capacity estimates (`≈ Est`, default `true`).
+  - `showOrchestratorModels`: When running an Orchestrator model, expand it into `[Planner → Executor]` from `settings.json` and highlight the active role from `transcript.jsonl` (default `true`).
   - `showTurnCacheHitRate`: Whether to display the per-turn prompt cache hit rate badge on line 2.
   - `showImageQuota`: Whether to display the image generation model quota bar on line 2.
   - `showSpeed`: Whether to display output token generation speed (`out: X tok/s`).

@@ -17,6 +17,9 @@ const {
   normalizeMaxAddedDirs,
   formatAddedDirEntries,
   formatAddedDirsInline,
+  isOrchestratorModel,
+  mergeOrchestratorConfig,
+  formatOrchestratorBadge,
   sanitizeTerminalText,
   formatTokens,
   formatDuration,
@@ -74,6 +77,7 @@ function renderHUD(state, agyData, config, quotaData, tierName, updateInfo) {
   const maxAddedDirs = normalizeMaxAddedDirs(display.maxAddedDirs, 2);
   const showUsername = display.showUsername === true;
   const showTurnCacheHitRate = display.showTurnCacheHitRate === true;
+  const showOrchestratorModels = display.showOrchestratorModels !== false;
   const showImageQuota = display.showImageQuota === true;
   const showQuotaCapacity = display.showQuotaCapacity !== false;
   const showQuotaBudget = display.showQuotaBudget !== false;
@@ -222,8 +226,22 @@ function renderHUD(state, agyData, config, quotaData, tierName, updateInfo) {
   const divider = ` ${gray}${glyph.vbar}${reset} `;
 
   // Layer 1: identity + status
+  const orchestratorInfo = showOrchestratorModels && isOrchestratorModel(agyData?.model, rawModelName)
+    ? mergeOrchestratorConfig(agyData?.orchestrator, state?.orchestrator)
+    : null;
+  const orchBadge = quotaStyle !== 'adaptive' && orchestratorInfo
+    ? formatOrchestratorBadge({
+        orchestrator: orchestratorInfo,
+        lastModel: state?.lastModel || null,
+        unicode,
+        compactEffort: isCompact,
+        color: green,
+        dim,
+        reset,
+      })
+    : null;
   const line1Parts = [
-    `${green}${modelName}${reset}`,
+    orchBadge || `${green}${modelName}${reset}`,
     `${magenta}${plan}${reset}`,
   ];
   if (showGitBranch && branchName) line1Parts.unshift(branchName);
@@ -411,14 +429,14 @@ function renderHUD(state, agyData, config, quotaData, tierName, updateInfo) {
       flags: {
         showGitBranch, showGitStatus, showTokenBar, showBreadcrumbs, showCurrentDir,
         showAddedDirs, showAddedDirBranches, showUsername,
-        showTurnCacheHitRate, showImageQuota, showQuotaCapacity, showQuotaBudget,
+        showTurnCacheHitRate, showOrchestratorModels, showImageQuota, showQuotaCapacity, showQuotaBudget,
         showCost, showDailyCost, showWeeklyCost, showSpeed,
         showModeBadges: display.showModeBadges !== false,
         showRuntimeBadges: display.showRuntimeBadges !== false,
         compactPlanName: display.compactPlanName !== false,
       },
       metrics: {
-        usage, totalInput, ctxPercent, plan, rawModelName, modelName, currentDir, addedEntries, maxAddedDirs, username,
+        usage, totalInput, ctxPercent, plan, rawModelName, modelName, orchestratorInfo, currentDir, addedEntries, maxAddedDirs, username,
         costTotals, sessionCost, outputSpeed, turnCacheMetrics, isCacheSmoothApplied,
         tokenTotal, detailParts, quotaCapacity,
       },

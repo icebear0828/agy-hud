@@ -23,6 +23,9 @@ const {
   normalizeDirPath,
   readGitBranchFast,
   writeJsonAtomic,
+  isOrchestratorModelName,
+  isOrchestratorModel,
+  getOrchestratorConfig,
   getGitInfo,
   parseGitStatusPorcelainV2,
   resolveGitRepoFast,
@@ -1646,6 +1649,107 @@ test('getSessionState short-circuits addedDirs when maxAddedDirs is 0 and caps b
     assert.equal(cappedState.addedDirs.length, 3);
     assert.deepEqual(cappedState.addedDirBranches, { [path.resolve(extra1)]: 'br-extra1' });
   } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('getOrchestratorConfig resolves stdin > workspace > global (with globalSettings reuse) and getSessionState tracks lastModel & composite model.id', async () => {
+  assert.equal(isOrchestratorModelName('Orchestrator (Neon)'), true);
+  assert.equal(isOrchestratorModelName('orchestrator'), true);
+  assert.equal(isOrchestratorModelName('gemini-pro-orchestrator-neon'), true);
+  assert.equal(isOrchestratorModelName('Gemini 4 Neon (XHigh)'), false);
+  assert.equal(isOrchestratorModel({ id: 'gemini-pro-orchestrator-neon' }), true);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hud-orch-'));
+  const dataDir = path.join(tmpDir, 'data');
+  const workspace = path.join(tmpDir, 'workspace');
+  const prevDataDir = process.env.AGY_HUD_DATA_DIR;
+
+  try {
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.mkdirSync(path.join(workspace, '.gemini'), { recursive: true });
+    process.env.AGY_HUD_DATA_DIR = dataDir;
+
+    fs.writeFileSync(path.join(dataDir, 'settings.json'), JSON.stringify({
+      orchestrator: {
+        planner: 'Gemini 4 Neon (XHigh)',
+        executor: 'Gemini 4 Hydrogen (High)',
+      },
+    }));
+    assert.deepEqual(getOrchestratorConfig(workspace, null), {
+      planner: 'Gemini 4 Neon (XHigh)',
+      executor: 'Gemini 4 Hydrogen (High)',
+    });
+
+    // Explicit globalSettings option avoids reading global settings.json from disk
+    assert.deepEqual(
+      getOrchestratorConfig(workspace, null, {
+        globalSettings: {
+          orchestrator: { planner: 'Gemini 3.1 Pro (High)', executor: 'Gemini 3.5 Flash (High)' },
+        },
+      }),
+      {
+        planner: 'Gemini 3.1 Pro (High)',
+        executor: 'Gemini 3.5 Flash (High)',
+      }
+    );
+    assert.equal(getOrchestratorConfig(workspace, null, { globalSettings: null }), null);
+
+    // Workspace .gemini/settings.json overrides planner while falling back to global executor
+    fs.writeFileSync(path.join(workspace, '.gemini', 'settings.json'), JSON.stringify({
+      orchestrator: { planner: 'Claude Opus 4.6 (Thinking)' },
+    }));
+    assert.deepEqual(getOrchestratorConfig(workspace, null), {
+      planner: 'Claude Opus 4.6 (Thinking)',
+      executor: 'Gemini 4 Hydrogen (High)',
+    });
+
+    // Stdin orchestrator takes highest precedence
+    assert.deepEqual(getOrchestratorConfig(workspace, {
+      orchestrator: { planner: 'Gemini 4 Carbon (High)', executor: 'Gemini 3.8 Flash (Low)' },
+    }), {
+      planner: 'Gemini 4 Carbon (High)',
+      executor: 'Gemini 3.8 Flash (Low)',
+    });
+
+    const transcriptPath = path.join(tmpDir, 'transcript.jsonl');
+    fs.writeFileSync(transcriptPath, [
+      JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-xhigh' }),
+      JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', model: 'gemini-4-hydrogen-high' }),
+      '',
+    ].join('\n'));
+
+    // Detected via display_name
+    const state = await getSessionState(transcriptPath, workspace, {
+      skipUsername: true,
+      agyData: { model: { display_name: 'Orchestrator (Neon)' } },
+    });
+    assert.equal(state.lastModel, 'gemini-4-hydrogen-high');
+    assert.deepEqual(state.orchestrator, {
+      planner: 'Claude Opus 4.6 (Thinking)',
+      executor: 'Gemini 4 Hydrogen (High)',
+    });
+
+    // Detected via composite model.id when display_name is absent
+    const stateById = await getSessionState(transcriptPath, workspace, {
+      skipUsername: true,
+      agyData: { model: { id: 'gemini-pro-orchestrator-neon' } },
+    });
+    assert.deepEqual(stateById.orchestrator, {
+      planner: 'Claude Opus 4.6 (Thinking)',
+      executor: 'Gemini 4 Hydrogen (High)',
+    });
+
+    // Respects showOrchestratorModels: false
+    const stateDisabled = await getSessionState(transcriptPath, workspace, {
+      skipUsername: true,
+      agyData: { model: { display_name: 'Orchestrator (Neon)' } },
+      config: { display: { showOrchestratorModels: false } },
+    });
+    assert.equal(stateDisabled.orchestrator, undefined);
+  } finally {
+    if (prevDataDir === undefined) delete process.env.AGY_HUD_DATA_DIR;
+    else process.env.AGY_HUD_DATA_DIR = prevDataDir;
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

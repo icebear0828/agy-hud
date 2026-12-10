@@ -226,6 +226,7 @@ powershell -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.c
     "username": "",
     "showQuotaBudget": true,
     "showQuotaCapacity": true,
+    "showOrchestratorModels": true,
     "showTurnCacheHitRate": false,
     "showImageQuota": false,
     "showModeBadges": true,
@@ -267,6 +268,7 @@ powershell -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.c
   - `username`：自定义显示名称以覆盖登录邮箱或系统用户名。
   - `showQuotaBudget`：是否展示 5h 与周配额池可用/总美元预算（`≈ 可用费用` / `≈ Budget`，默认开启 `true`，跨模型切换保持一致）。
   - `showQuotaCapacity`：是否展示 5h 与周配额 Token 容量反推估算（`≈ 估算` / `≈ Est`，默认开启 `true`）。
+  - `showOrchestratorModels`：使用 Orchestrator 路由模型时，从 `settings.json` 展开为 `[Planner → Executor]` 双模型徽章，并依据 `transcript.jsonl` 高亮当前活跃角色（默认 `true`）。
   - `showTurnCacheHitRate`：是否在第 2 行显示单轮 Prompt 缓存命中率徽章。
   - `showImageQuota`：是否在第 2 行显示生图模型配额进度条。
   - `showSpeed`：是否显示 Token 输出生成速率（`out: X tok/s`）。

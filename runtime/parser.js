@@ -522,6 +522,82 @@ function scanBrainTranscriptSteps(rootDir, minMtimeMs = 0) {
   return scanBrainTranscriptsIncremental(rootDir, minMtimeMs, null).changed;
 }
 
+// Local Orchestrator model matcher kept in parser.js to preserve the
+// parser -> renderer layer boundary (no runtime/renderer/* dependency here).
+function isOrchestratorModelName(name) {
+  return /(?:^|[^a-z0-9])orchestrator(?:$|[^a-z0-9])/i.test(String(name || '').trim());
+}
+
+function isOrchestratorModel(model, fallbackName = '') {
+  if (typeof model === 'string') {
+    if (model.trim()) return isOrchestratorModelName(model);
+    return isOrchestratorModelName(fallbackName);
+  }
+  if (model && typeof model === 'object') {
+    const displayName = typeof model.display_name === 'string' ? model.display_name.trim() : '';
+    const modelId = typeof model.id === 'string' ? model.id.trim() : '';
+    if (isOrchestratorModelName(displayName) || isOrchestratorModelName(modelId)) {
+      return true;
+    }
+    if (!displayName && !modelId && fallbackName) {
+      return isOrchestratorModelName(fallbackName);
+    }
+    return false;
+  }
+  return isOrchestratorModelName(fallbackName);
+}
+
+function extractOrchestratorConfig(settings) {
+  const orch = settings?.orchestrator;
+  if (!orch || typeof orch !== 'object' || Array.isArray(orch)) return null;
+  const planner = typeof orch.planner === 'string' && orch.planner.trim() ? orch.planner.trim() : null;
+  const executor = typeof orch.executor === 'string' && orch.executor.trim() ? orch.executor.trim() : null;
+  return (planner || executor) ? { planner, executor } : null;
+}
+
+function readOrchestratorFromFile(settingsPath) {
+  try {
+    if (!settingsPath || !fs.existsSync(settingsPath)) return null;
+    const settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+    return extractOrchestratorConfig(settings);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolve Orchestrator planner/executor model configuration.
+ * Precedence: stdin `agyData.orchestrator` > workspace `.gemini/settings.json` > global `settings.json`.
+ *
+ * @param {string|null} cwd
+ * @param {Object|null} [agyData=null]
+ * @param {{ globalSettings?: Object|null }} [options={}]
+ * @returns {{ planner: string|null, executor: string|null }|null}
+ */
+function getOrchestratorConfig(cwd, agyData = null, options = {}) {
+  const fromStdin = extractOrchestratorConfig(agyData);
+  let planner = fromStdin?.planner || null;
+  let executor = fromStdin?.executor || null;
+
+  if ((!planner || !executor) && cwd) {
+    const localOrch = readOrchestratorFromFile(path.join(cwd, '.gemini', 'settings.json'));
+    if (localOrch) {
+      if (!planner && localOrch.planner) planner = localOrch.planner;
+      if (!executor && localOrch.executor) executor = localOrch.executor;
+    }
+  }
+  if (!planner || !executor) {
+    const globalOrch = options && Object.hasOwn(options, 'globalSettings')
+      ? extractOrchestratorConfig(options.globalSettings)
+      : readOrchestratorFromFile(resolveAntigravityPath('settings.json'));
+    if (globalOrch) {
+      if (!planner && globalOrch.planner) planner = globalOrch.planner;
+      if (!executor && globalOrch.executor) executor = globalOrch.executor;
+    }
+  }
+  return (planner || executor) ? { planner, executor } : null;
+}
+
 /**
  * Pure parser for `git status --porcelain=v2 --branch` stdout.
  * Handles `\n` and `\r\n`, detached HEAD (`@<7-hex>` or `'HEAD'`), unborn HEAD
@@ -1234,6 +1310,7 @@ async function getSessionState(transcriptPath, customCwd = null, options = {}) {
   let lastStepTimeMs = null;
   let sessionStartedAt = null;
   let transcriptTotals = null;
+  let lastModel = null;
 
   if (typeof transcriptPath === 'string' && transcriptPath) {
     try {
@@ -1260,6 +1337,9 @@ async function getSessionState(transcriptPath, customCwd = null, options = {}) {
           }
           if (typeof entry.model === 'string' && entry.model.trim()) {
             lastSeenModel = entry.model.trim();
+            if (entry.type === 'PLANNER_RESPONSE') {
+              lastModel = lastSeenModel;
+            }
           }
           const entryTimeMs = entry.created_at ? Date.parse(entry.created_at) : null;
           if (entryTimeMs !== null && Number.isFinite(entryTimeMs)) {
@@ -1514,13 +1594,17 @@ async function getSessionState(transcriptPath, customCwd = null, options = {}) {
     } catch {}
   }
 
-  // Count MCP servers
+  // Count MCP servers (also retain parsed global settings for Orchestrator lookup)
   let mcpCount = 0;
+  let globalSettings = null;
   try {
     const settingsPath = resolveAntigravityPath('settings.json');
     if (fs.existsSync(settingsPath)) {
-      const settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
-      const mcps = settings.mcpServers || settings.mcp;
+      const parsed = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        globalSettings = parsed;
+      }
+      const mcps = globalSettings?.mcpServers || globalSettings?.mcp;
       if (mcps && typeof mcps === 'object') {
         mcpCount += Object.keys(mcps).length;
       }
@@ -1575,6 +1659,13 @@ async function getSessionState(transcriptPath, customCwd = null, options = {}) {
   if (transcriptTotals) state.transcriptTotals = transcriptTotals;
   if (imageExhausted) state.imageExhausted = imageExhausted;
   if (totalApiDurationMs > 0) state.totalApiDurationMs = totalApiDurationMs;
+  if (lastModel) state.lastModel = lastModel;
+
+  const showOrchestratorModels = display.showOrchestratorModels !== false;
+  if (showOrchestratorModels && isOrchestratorModel(options?.agyData?.model, options?.fallbackModel || '')) {
+    const orchestrator = getOrchestratorConfig(cwd, options?.agyData || null, { globalSettings });
+    if (orchestrator) state.orchestrator = orchestrator;
+  }
   return state;
 }
 
@@ -1680,6 +1771,9 @@ module.exports = {
   normalizeDirPath,
   readGitBranchFast,
   writeJsonAtomic,
+  isOrchestratorModelName,
+  isOrchestratorModel,
+  getOrchestratorConfig,
   getGitInfo,
   parseGitStatusPorcelainV2,
   resolveGitRepoFast,

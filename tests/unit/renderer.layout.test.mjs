@@ -115,6 +115,73 @@ describe('renderer / line composition', () => {
     assert.doesNotMatch(nonGit, /\[B\]/);
     assert.doesNotMatch(nonGit, /unknown/);
   });
+
+  test('renders Orchestrator planner -> executor badge for planner/executor active, single-sided, composite model.id, and respects toggle', () => {
+    const agyData = {
+      model: { display_name: 'Orchestrator (Neon)' },
+      context_window: { total_input_tokens: 0, total_output_tokens: 0, used_percentage: 0 },
+    };
+    const baseState = {
+      steps: 2,
+      branch: 'main',
+      orchestrator: {
+        planner: 'Gemini 4 Neon (XHigh)',
+        executor: 'Gemini 4 Hydrogen (High)',
+      },
+      lastModel: 'gemini-4-hydrogen-high',
+    };
+
+    const uniExec = renderHUD(baseState, agyData, { display: { unicode: true, useNerdFonts: false } });
+    const plainExec = uniExec.replace(/\x1b\[[0-9;]*m/g, '');
+    assert.match(plainExec, /\[Neon ◑ xhigh → Hydrogen ◑ high\]/);
+    assert.match(uniExec, /\x1b\[2mNeon ◑ xhigh/);
+
+    const uniPlanner = renderHUD(
+      { ...baseState, lastModel: 'gemini-4-neon-xhigh' },
+      agyData,
+      { display: { unicode: true, useNerdFonts: false } }
+    );
+    assert.match(uniPlanner, /\x1b\[2mHydrogen ◑ high/);
+    assert.doesNotMatch(uniPlanner, /\x1b\[2mNeon ◑ xhigh/);
+
+    const compact = renderHUD(baseState, agyData, { display: { quotaStyle: 'compact', unicode: false, useNerdFonts: false } })
+      .replace(/\x1b\[[0-9;]*m/g, '');
+    assert.match(compact, /\[Neon\(xh\)->Hydrogen\(h\)\]/);
+
+    // Composite internal model.id without display_name still expands
+    const byId = renderHUD(
+      baseState,
+      {
+        model: { id: 'gemini-pro-orchestrator-neon' },
+        context_window: { total_input_tokens: 0, total_output_tokens: 0, used_percentage: 0 },
+      },
+      { display: { unicode: false, useNerdFonts: false } }
+    ).replace(/\x1b\[[0-9;]*m/g, '');
+    assert.match(byId, /\[Neon xhigh -> Hydrogen high\]/);
+
+    // Partial stdin override merges with state.orchestrator instead of dropping executor
+    const partialOverride = renderHUD(
+      baseState,
+      {
+        ...agyData,
+        orchestrator: { planner: 'Claude Opus 4.6 (Thinking)' },
+      },
+      { display: { unicode: false, useNerdFonts: false } }
+    ).replace(/\x1b\[[0-9;]*m/g, '');
+    assert.match(partialOverride, /\[Opus 4\.6 thinking -> Hydrogen high\]/);
+
+    const disabled = renderHUD(baseState, agyData, { display: { showOrchestratorModels: false, unicode: false, useNerdFonts: false } })
+      .replace(/\x1b\[[0-9;]*m/g, '');
+    assert.match(disabled, /Orchestrator \(Neon\)/);
+    assert.doesNotMatch(disabled, /Hydrogen/);
+
+    // Non-orchestrator model ignores state.orchestrator
+    const normal = renderHUD(baseState, {
+      ...agyData,
+      model: { display_name: 'Gemini 4 Neon (XHigh)' },
+    }, { display: { unicode: false, useNerdFonts: false } }).replace(/\x1b\[[0-9;]*m/g, '');
+    assert.doesNotMatch(normal, /Hydrogen/);
+  });
 });
 
 describe('renderer / metadata line', () => {

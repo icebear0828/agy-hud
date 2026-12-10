@@ -899,4 +899,70 @@ describe('adaptive / feature parity & bug fixes', () => {
     }, null, 'Pro'));
     assert.doesNotMatch(disabled, /\+service-b\/api|\+web/);
   });
+
+  test('renders Orchestrator planner -> executor badge in adaptive mode with active role highlight, custom icon, ASCII, composite model.id, and toggle', () => {
+    const agyData = {
+      model: { display_name: 'Orchestrator (Neon)' },
+      context_window: { total_input_tokens: 1000, total_output_tokens: 200, context_window_size: 1_000_000, used_percentage: 10 },
+    };
+    const baseState = {
+      steps: 2,
+      branch: 'main',
+      currentDir: 'repo',
+      orchestrator: {
+        planner: 'Gemini 4 Neon (XHigh)',
+        executor: 'Gemini 4 Hydrogen (High)',
+      },
+      lastModel: 'gemini-4-hydrogen-high',
+    };
+
+    const uni = renderHUD(baseState, agyData, {
+      language: 'en',
+      display: { quotaStyle: 'adaptive', maxWidth: 200, unicode: true, showQuotaBudget: false, showQuotaCapacity: false },
+    }, null, 'Pro');
+    assert.match(stripAnsi(uni), /\[Neon ◑ xhigh → Hydrogen ◑ high\]/);
+    assert.match(uni, /\x1b\[2mNeon ◑ xhigh/);
+
+    // Planner active dims executor
+    const plannerActive = renderHUD({ ...baseState, lastModel: 'gemini-4-neon-xhigh' }, agyData, {
+      language: 'en',
+      display: { quotaStyle: 'adaptive', maxWidth: 200, unicode: true, showQuotaBudget: false, showQuotaCapacity: false },
+    }, null, 'Pro');
+    assert.match(plannerActive, /\x1b\[2mHydrogen ◑ high/);
+    assert.doesNotMatch(plannerActive, /\x1b\[2mNeon ◑ xhigh/);
+
+    // ASCII adaptive mode stays strictly 7-bit ASCII
+    const asc = stripAnsi(renderHUD(baseState, agyData, {
+      language: 'en',
+      display: { quotaStyle: 'adaptive', maxWidth: 200, unicode: false, showQuotaBudget: false, showQuotaCapacity: false },
+    }, null, 'Pro'));
+    assert.match(asc, /\[Neon xhigh -> Hydrogen high\]/);
+    assert.doesNotMatch(asc, /[^\x00-\x7f]/);
+
+    // Custom model icon prefix is preserved
+    const withIcon = stripAnsi(renderHUD(baseState, agyData, {
+      language: 'en',
+      icons: { model: 'M:' },
+      display: { quotaStyle: 'adaptive', maxWidth: 200, unicode: false, showQuotaBudget: false, showQuotaCapacity: false },
+    }, null, 'Pro'));
+    assert.match(withIcon, /M:\[Neon xhigh -> Hydrogen high\]/);
+
+    // Composite model.id without display_name
+    const byId = stripAnsi(renderHUD(baseState, {
+      ...agyData,
+      model: { id: 'gemini-pro-orchestrator-neon' },
+    }, {
+      language: 'en',
+      display: { quotaStyle: 'adaptive', maxWidth: 200, unicode: false, showQuotaBudget: false, showQuotaCapacity: false },
+    }, null, 'Pro'));
+    assert.match(byId, /\[Neon xhigh -> Hydrogen high\]/);
+
+    // Disabled falls back to standard adaptive model badge
+    const disabled = stripAnsi(renderHUD(baseState, agyData, {
+      language: 'en',
+      display: { quotaStyle: 'adaptive', maxWidth: 200, unicode: true, showOrchestratorModels: false, showQuotaBudget: false, showQuotaCapacity: false },
+    }, null, 'Pro'));
+    assert.match(disabled, /\[Orchestrator ◑ neon\]/);
+    assert.doesNotMatch(disabled, /Hydrogen/);
+  });
 });
