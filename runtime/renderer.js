@@ -221,15 +221,24 @@ function renderHUD(state, agyData, config, quotaData, tierName, updateInfo) {
   }
   // Cost tracking & formatting
   let sevenDayResetAt = null;
+  let sevenDayRemainingFraction = null;
   if (isValidResetTime(quotaData?.providerQuota?.google?.weekly?.resetTime)) {
     sevenDayResetAt = quotaData.providerQuota.google.weekly.resetTime;
+    if (typeof quotaData.providerQuota.google.weekly.remainingFraction === 'number') {
+      sevenDayRemainingFraction = quotaData.providerQuota.google.weekly.remainingFraction;
+    }
   } else if (Array.isArray(quotaData)) {
     const weeklyQ = quotaData.find(q => isValidResetTime(q.windows?.weekly?.resetTime));
-    if (weeklyQ) sevenDayResetAt = weeklyQ.windows.weekly.resetTime;
+    if (weeklyQ) {
+      sevenDayResetAt = weeklyQ.windows.weekly.resetTime;
+      if (typeof weeklyQ.windows.weekly.remainingFraction === 'number') {
+        sevenDayRemainingFraction = weeklyQ.windows.weekly.remainingFraction;
+      }
+    }
   }
 
   const costTotals = state?.costTotals ?? ((showCost || showDailyCost || showWeeklyCost)
-    ? getCostTotals(agyData, { allowRoutedCost: display.showRoutedCost, sevenDayResetAt }, undefined, state)
+    ? getCostTotals(agyData, { allowRoutedCost: display.showRoutedCost, sevenDayResetAt, sevenDayRemainingFraction }, undefined, state)
     : null);
   const sessionCost = showCost
     ? (costTotals?.sessionUsd ?? getSessionCostUsd(agyData, state, { allowRoutedCost: display.showRoutedCost }))

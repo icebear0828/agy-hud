@@ -468,8 +468,18 @@ function detectWindowRollover(prevWindow, newReading, windowType, now = Date.now
     return true;
   }
 
+  const prevRem = prevWindow.lastRemaining;
+  const currRem = newReading.remainingFraction;
+  const prevIsConsumed = Number.isFinite(prevRem) && prevRem < 1 - 1e-6;
+  const currIsFull = Number.isFinite(currRem) && currRem >= 1 - 1e-6;
+
   if (prevResetMs !== null && newResetMs !== null) {
     if ((newResetMs - prevResetMs) > jitterMs) {
+      // Reject transient synthetic `1.0 / far-future` readings while the active
+      // consumed window still has > jitterMs remaining before expiry.
+      if (prevIsConsumed && currIsFull && prevResetMs > now + jitterMs) {
+        return false;
+      }
       return true;
     }
     // Same quota cycle (resetTime unchanged within jitter, or stale earlier resetTime):
@@ -477,8 +487,6 @@ function detectWindowRollover(prevWindow, newReading, windowType, now = Date.now
     return false;
   }
 
-  const prevRem = prevWindow.lastRemaining;
-  const currRem = newReading.remainingFraction;
   if (Number.isFinite(prevRem) && Number.isFinite(currRem) && currRem > prevRem + UPWARD_JITTER_TOLERANCE) {
     return true;
   }
@@ -779,7 +787,20 @@ function foldObservationIntoLedger(ledger, observation) {
         const reading = wins[winType];
         if (!reading || !Number.isFinite(reading.remainingFraction)) continue;
         const prevWin = bucketState.windows[winType];
-        if (!prevWin) {
+        const jitterMs = WINDOW_JITTER_MS[winType] || WINDOW_JITTER_MS.fiveHour;
+        const prevResetMs = prevWin ? parseResetMs(prevWin.resetMs ?? prevWin.resetTime) : null;
+        const newResetMs = parseResetMs(reading.resetTime);
+        const prevIsUnconsumedPlaceholder = Boolean(
+          prevWin &&
+          prevResetMs !== null &&
+          newResetMs !== null &&
+          newResetMs > now &&
+          newResetMs < prevResetMs - jitterMs &&
+          (!Number.isFinite(prevWin.lastRemaining) || prevWin.lastRemaining >= 1 - 1e-6) &&
+          (Number(prevWin.observedDeltaQ) || 0) <= 0
+        );
+
+        if (!prevWin || prevIsUnconsumedPlaceholder) {
           bucketState.windows[winType] = createEmptyWindowState(reading, winType, now);
           windowNewlyCreated[`${bKey}:${winType}`] = true;
           changed = true;
@@ -795,7 +816,6 @@ function foldObservationIntoLedger(ledger, observation) {
             changed = true;
           }
           // Refresh resetMs within jitter tolerance if previously missing.
-          const newResetMs = parseResetMs(reading.resetTime);
           if (prevWin.resetMs === null && newResetMs !== null) {
             prevWin.resetMs = newResetMs;
             prevWin.openedAt = newResetMs - (WINDOW_DURATION_MS[winType] || WINDOW_DURATION_MS.fiveHour);
@@ -1069,6 +1089,16 @@ function foldObservationIntoLedger(ledger, observation) {
         const win = account.buckets[bKey].windows[winType];
         if (!reading || !win || !Number.isFinite(reading.remainingFraction)) continue;
         if (windowNewlyCreated[`${bKey}:${winType}`]) continue;
+
+        // Skip readings whose resetTime belongs to a different cycle (e.g. rejected premature
+        // synthetic 1.0/now+7d blip or stale earlier-cycle reading) so we never compute dQ
+        // across mismatched cycles.
+        const winResetMs = parseResetMs(win.resetMs ?? win.resetTime);
+        const readingResetMs = parseResetMs(reading.resetTime);
+        const jitterMs = WINDOW_JITTER_MS[winType] || WINDOW_JITTER_MS.fiveHour;
+        if (winResetMs !== null && readingResetMs !== null && Math.abs(readingResetMs - winResetMs) > jitterMs) {
+          continue;
+        }
 
         const currRemaining = clamp(0, 1, reading.remainingFraction);
         const dQ = win.lastRemaining - currRemaining;

@@ -200,23 +200,39 @@ function getCostTotals(agyData, options = {}, deps = defaultDeps, state = null) 
     ? resetAt - SEVEN_DAY_WINDOW_MS
     : null;
 
-  if (windowStart !== null && ledger.week.start + WEEK_RESET_JITTER_MS < windowStart) {
+  const hasActiveWeekSpend = ledger.week.carry > 0 ||
+    Object.values(ledger.sessions).some(s => Math.max(0, s.total - s.weekBaseline) > 0);
+  const isSyntheticFullReset =
+    typeof options?.sevenDayRemainingFraction === 'number' &&
+    Number.isFinite(options.sevenDayRemainingFraction) &&
+    options.sevenDayRemainingFraction >= 1 - 1e-6 &&
+    hasActiveWeekSpend &&
+    ledger.week.start + SEVEN_DAY_WINDOW_MS > now + WEEK_RESET_JITTER_MS;
+
+  const effectiveWindowStart = isSyntheticFullReset ? null : windowStart;
+
+  if (effectiveWindowStart !== null && ledger.week.start + WEEK_RESET_JITTER_MS < effectiveWindowStart) {
     for (const session of Object.values(ledger.sessions)) {
       session.weekBaseline = session.total;
     }
-    ledger.week = { start: now, carry: 0, carriedSessions: {} };
+    ledger.week = { start: Math.min(now, effectiveWindowStart), carry: 0, carriedSessions: {} };
     changed = true;
   }
 
   const todayStartMs = localMidnightMs(now);
-  const effectiveWeekStart = windowStart !== null ? windowStart : (ledger.week.start ?? todayStartMs);
+  const effectiveWeekStart = effectiveWindowStart !== null ? effectiveWindowStart : (ledger.week.start ?? todayStartMs);
 
-  // One-time v1/v2 -> v3 migration: rebuild ledger from authoritative per-step brain
-  // transcripts (including background /swarm, /boost, and invoke_subagent conversations).
+  // One-time v1/v2 -> v3 migration, or backward week.start self-healing when real
+  // sevenDayResetAt returns after a poisoned future resetTime: rebuild ledger from
+  // authoritative per-step brain transcripts (including background /swarm, /boost, subagents).
+  const needsBackwardWeekHeal = effectiveWindowStart !== null &&
+    effectiveWindowStart + WEEK_RESET_JITTER_MS < ledger.week.start;
   let didFullBrainRebuild = false;
-  if (ledger.version < DAILY_LEDGER_VERSION) {
-    ledger.version = DAILY_LEDGER_VERSION;
-    changed = true;
+  if (ledger.version < DAILY_LEDGER_VERSION || needsBackwardWeekHeal) {
+    if (ledger.version < DAILY_LEDGER_VERSION) {
+      ledger.version = DAILY_LEDGER_VERSION;
+      changed = true;
+    }
     const scanned = scanBrainTranscriptSteps(rootDir, Math.min(todayStartMs, effectiveWeekStart));
     if (scanned.length > 0) {
       didFullBrainRebuild = true;
@@ -246,9 +262,18 @@ function getCostTotals(agyData, options = {}, deps = defaultDeps, state = null) 
           rebuiltCarriedSessions[conv.convId] = convWeekUsd;
         }
       }
+      for (const [sid, s] of Object.entries(ledger.sessions)) {
+        if (!s.fromTranscript && !rebuiltSessions[sid]) {
+          rebuiltSessions[sid] = s;
+        }
+      }
       ledger.sessions = rebuiltSessions;
       ledger.week = { start: effectiveWeekStart, carry: rebuiltCarry, carriedSessions: rebuiltCarriedSessions };
       ledger.lastBrainScanAt = now;
+      changed = true;
+    } else if (needsBackwardWeekHeal) {
+      ledger.week.start = effectiveWeekStart;
+      changed = true;
     }
   }
 

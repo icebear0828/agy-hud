@@ -1635,4 +1635,99 @@ describe('quota-capacity / multi-session, resumed-session, regression, multi-acc
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test('detectWindowRollover rejects premature synthetic 100%/now+7d blip and ledger self-heals poisoned 100% weekly window without corrupting calibration', () => {
+    const dir = makeTmpDir();
+    try {
+      const now = Date.parse('2026-12-10T04:23:12Z');
+      const realWeekReset = '2026-12-12T21:52:26Z';
+      const syntheticWeekReset = '2026-12-17T04:23:12Z';
+      const reset5h = '2026-12-10T06:07:33Z';
+
+      // 1. Unit check: premature 1.0 / now+7d while active consumed cycle still has 2.7d left is NOT a rollover
+      const prevConsumedWeek = { resetMs: Date.parse(realWeekReset), lastRemaining: 0.4655 };
+      assert.equal(
+        detectWindowRollover(prevConsumedWeek, { remainingFraction: 1.0, resetTime: syntheticWeekReset }, 'weekly', now),
+        false,
+        'premature synthetic 100%/now+7d blip must not roll over active consumed window'
+      );
+
+      // 2. End-to-end ledger healing: start from a poisoned v4 quota-capacity.json (like user disk state
+      //    with weekly resetMs=Dec 17, lastRemaining=1.0, liveUnits=$6.61, prior.weekly=$2046.77)
+      const ledgerPath = path.join(dir, 'quota-capacity.json');
+      fs.writeFileSync(ledgerPath, JSON.stringify({
+        version: 4,
+        lastAccountKey: 'acct-heal',
+        accounts: {
+          'acct-heal': {
+            tier: 'Google AI Ultra',
+            lastSeenAt: now,
+            sessions: {},
+            brainFiles: {},
+            brainScanAt: now,
+            buckets: {
+              google: {
+                prior: { fiveHour: 445.08, weekly: 2046.77 },
+                windows: {
+                  fiveHour: {
+                    resetMs: Date.parse(reset5h),
+                    openedAt: Date.parse(reset5h) - 5 * 3600_000,
+                    lastRemaining: 0.8228,
+                    hasSubPercentPrecision: true,
+                    liveUnits: 12.5,
+                    lastTickUnits: 11.8,
+                    observedUnits: 11.8,
+                    observedDeltaQ: 0.0138,
+                    observedRawTokens: 50_000_000,
+                    pendingRawTokens: 0,
+                    byModel: { 'gemini-4-neon': { in: 7_000_000, out: 1_400_000, cache: 270_000_000 } },
+                    pendingByModel: {},
+                  },
+                  weekly: {
+                    resetMs: Date.parse(syntheticWeekReset),
+                    openedAt: now,
+                    lastRemaining: 1.0,
+                    hasSubPercentPrecision: false,
+                    liveUnits: 6.61,
+                    lastTickUnits: 0,
+                    observedUnits: 0,
+                    observedDeltaQ: 0,
+                    observedRawTokens: 0,
+                    pendingRawTokens: 28_000_000,
+                    byModel: {},
+                    pendingByModel: { 'gemini-4-neon': { in: 450_000, out: 70_000, cache: 27_000_000 } },
+                  },
+                },
+              },
+            },
+          },
+        },
+      }));
+
+      // Real non-expired weekly reading (46.58% / Dec 12) returns:
+      // Must reset weekly window cleanly to Dec 12, preserve prior ($2046.77), and NOT treat 1.0 -> 0.4658
+      // as a 53.4% drop for $6.61 ($12.37 total)!
+      const est = getQuotaCapacityEstimates(
+        { session_id: 's1', model: { id: 'gemini-4-neon-xhigh', display_name: 'Gemini 4 Neon (XHigh)' } },
+        { accountKey: 'acct-heal', sessionStartedAt: now - 3600_000 },
+        makeQuotaData(now + 60_000, {
+          google5h: { remainingFraction: 0.8228, resetTime: reset5h },
+          googleWeek: { remainingFraction: 0.46586826, resetTime: realWeekReset },
+        }),
+        { tierName: 'Google AI Ultra' },
+        { rootDir: () => dir, now: () => now + 60_000 }
+      );
+
+      assert.equal(est.weekly.status, 'ready');
+      assert.equal(est.weekly.isPrior, true, 'must keep prior calibration instead of corrupting with bogus 53% deltaQ');
+      assert.equal(est.weekly.totalUsd.toFixed(2), '2046.77');
+      assert.ok(est.weekly.remainingUsd > 900 && est.weekly.remainingUsd < 1000, `expected ~$953 remaining, got ${est.weekly.remainingUsd}`);
+
+      const saved = JSON.parse(fs.readFileSync(ledgerPath, 'utf8'));
+      assert.equal(saved.accounts['acct-heal'].buckets.google.windows.weekly.resetMs, Date.parse(realWeekReset));
+      assert.equal(saved.accounts['acct-heal'].buckets.google.windows.weekly.observedDeltaQ, 0);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -656,3 +656,68 @@ test('v2 -> v3 ledger migration recovers missing historical subagent spend from 
   assert.equal(totals.weekUsd.toFixed(4), (3.0 * neonRate.input).toFixed(4));
   assert.equal(readLedger().version, 3);
 });
+
+test('premature synthetic 100%/now+7d reset does not wipe active week spend, and backward sevenDayResetAt self-heals poisoned week from brain', () => {
+  const neonRate = getModelPricing('gemini-4-neon-xhigh');
+  const realReset = new Date(NOON + 3 * DAY_MS); // week opened NOON - 4d, still 3 days left
+  const syntheticReset = new Date(NOON + 7 * DAY_MS); // transient now + 7d blip
+
+  const writeBrainConv = (convId, entries, mtimeMs) => {
+    const dir = path.join(tempDir, 'brain', convId, '.system_generated', 'logs');
+    fs.mkdirSync(dir, { recursive: true });
+    const p = path.join(dir, 'transcript.jsonl');
+    fs.writeFileSync(p, entries.map(e => JSON.stringify(e)).join('\n') + '\n');
+    fs.utimesSync(p, new Date(mtimeMs), new Date(mtimeMs));
+  };
+
+  // Two days ago (inside current week): $6.00 spend
+  writeBrainConv('old-week-conv', [{
+    step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE',
+    created_at: new Date(NOON - 2 * DAY_MS).toISOString(),
+    model: 'gemini-4-neon-xhigh', input_tokens: 2_000_000, cache_read_tokens: 0, output_tokens: 0,
+  }], NOON - 2 * DAY_MS);
+
+  // Today: $3.00 spend
+  writeBrainConv('today-conv', [{
+    step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE',
+    created_at: new Date(NOON - 60_000).toISOString(),
+    model: 'gemini-4-neon-xhigh', input_tokens: 1_000_000, cache_read_tokens: 0, output_tokens: 0,
+  }], NOON - 60_000);
+
+  // Normal render establishes real week spend ($9.00) and today spend ($3.00)
+  let totals = getCostTotals({}, { sevenDayResetAt: realReset, sevenDayRemainingFraction: 0.4655 }, deps(NOON));
+  assert.equal(totals.todayUsd.toFixed(4), (1.0 * neonRate.input).toFixed(4));
+  assert.equal(totals.weekUsd.toFixed(4), (3.0 * neonRate.input).toFixed(4));
+
+  // Transient synthetic 1.0 / now+7d blip while real week still has 3 days left must NOT wipe week spend!
+  totals = getCostTotals({}, { sevenDayResetAt: syntheticReset, sevenDayRemainingFraction: 1.0 }, deps(NOON + 10_000));
+  assert.equal(totals.todayUsd.toFixed(4), (1.0 * neonRate.input).toFixed(4));
+  assert.equal(totals.weekUsd.toFixed(4), (3.0 * neonRate.input).toFixed(4));
+
+  // Simulate an already-poisoned v3 ledger (like user disk after v0.3.7 blip: week.start = NOON, carry = 0, weekBaseline = total)
+  fs.writeFileSync(getDailyCostLedgerPath(tempDir), JSON.stringify({
+    version: 3,
+    date: localDateKey(NOON),
+    sessions: {
+      'today-conv': {
+        baseline: 0,
+        weekBaseline: 1.0 * neonRate.input,
+        sessionBaseline: 0,
+        total: 1.0 * neonRate.input,
+        ts: NOON - 60_000,
+        fromTranscript: true,
+        mtimeMs: NOON - 60_000,
+        size: 100,
+      },
+    },
+    week: { start: NOON, carry: 0, carriedSessions: {} },
+    lastBrainScanAt: NOON,
+  }));
+
+  // When real sevenDayResetAt (NOON + 3d -> windowStart = NOON - 4d < ledger.week.start = NOON) returns,
+  // ledger MUST self-heal full week spend ($9.00) from brain/ transcripts!
+  totals = getCostTotals({}, { sevenDayResetAt: realReset, sevenDayRemainingFraction: 0.4658 }, deps(NOON + 20_000));
+  assert.equal(totals.todayUsd.toFixed(4), (1.0 * neonRate.input).toFixed(4));
+  assert.equal(totals.weekUsd.toFixed(4), (3.0 * neonRate.input).toFixed(4));
+  assert.equal(readLedger().week.start, realReset.getTime() - 7 * DAY_MS);
+});

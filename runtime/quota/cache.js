@@ -128,19 +128,31 @@ function mergeProviderQuota(prev, incoming, now = Date.now()) {
             const prevResetMs = Date.parse(prevWin.resetTime);
             const incResetMs = Date.parse(winVal.resetTime);
             const jitterMs = PROVIDER_WINDOW_JITTER_MS[winKey] || PROVIDER_WINDOW_JITTER_MS.fiveHour;
-            if (Number.isFinite(prevResetMs) && Number.isFinite(incResetMs)) {
-              // Ignore stale readings from an earlier cycle or stale higher remainingFraction
-              // from another terminal within the same quota cycle.
-              if (incResetMs < prevResetMs - jitterMs) {
+            if (Number.isFinite(prevResetMs) && prevResetMs > 0 && Number.isFinite(incResetMs) && incResetMs > 0) {
+              const prevRem = typeof prevWin.remainingFraction === 'number' && Number.isFinite(prevWin.remainingFraction)
+                ? prevWin.remainingFraction
+                : null;
+              const incRem = typeof winVal.remainingFraction === 'number' && Number.isFinite(winVal.remainingFraction)
+                ? winVal.remainingFraction
+                : null;
+              const prevIsConsumed = prevRem !== null && prevRem < 1 - 1e-6;
+              const incIsFull = incRem !== null && incRem >= 1 - 1e-6;
+
+              // Ignore transient synthetic 100% / far-future resetTime readings (e.g. backend/reload
+              // default `1.0 / now+7d`) while an active consumed cycle still has > jitterMs before expiry.
+              if (incResetMs > prevResetMs + jitterMs && prevIsConsumed && incIsFull && prevResetMs > now + jitterMs) {
                 continue;
               }
+              // Ignore stale earlier-cycle readings only when the cached newer cycle has real consumption;
+              // if the cached far-future entry is an unconsumed 100% placeholder, allow a real non-expired
+              // reading to overwrite and self-heal it immediately.
+              if (incResetMs < prevResetMs - jitterMs && prevIsConsumed) {
+                continue;
+              }
+              // Within the same cycle, ignore stale higher remainingFraction from idle terminals
+              // or lagging server replicas.
               const sameCycle = Math.abs(incResetMs - prevResetMs) <= jitterMs;
-              if (
-                sameCycle &&
-                typeof prevWin.remainingFraction === 'number' && Number.isFinite(prevWin.remainingFraction) &&
-                typeof winVal.remainingFraction === 'number' && Number.isFinite(winVal.remainingFraction) &&
-                winVal.remainingFraction > prevWin.remainingFraction
-              ) {
+              if (sameCycle && prevRem !== null && incRem !== null && incRem > prevRem) {
                 continue;
               }
             }
