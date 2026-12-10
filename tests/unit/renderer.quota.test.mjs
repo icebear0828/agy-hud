@@ -1,7 +1,11 @@
 import { describe, test } from 'node:test';
 import assert from 'node:assert';
 import { renderHUD } from '../../runtime/renderer.js';
-import { visibleColumnWidth } from '../../runtime/renderer/quota-render.js';
+import {
+  ANSI_STRIP_RE,
+  resolveProviderWindows,
+  visibleColumnWidth,
+} from '../../runtime/renderer/quota-render.js';
 
 describe('renderer / quota lines', () => {
   describe('table mode', () => {
@@ -1130,6 +1134,269 @@ describe('renderer / quota lines', () => {
 
       const compactOut = strip(renderHUD(state, agyData, { language: 'en', display: { quotaStyle: 'compact', unicode: false } }, quotaData));
       assert.doesNotMatch(compactOut, /~now/, 'compact mode must not render ~now for zero-epoch resetTime');
+    });
+  });
+
+  describe('resolveProviderWindows', () => {
+    const now = Date.parse('2026-06-01T12:00:00Z');
+    const in2h = new Date(now + 2 * 3600_000).toISOString();
+    const in4h = new Date(now + 4 * 3600_000).toISOString();
+    const in3d = new Date(now + 3 * 86400_000).toISOString();
+    const in6d = new Date(now + 6 * 86400_000).toISOString();
+    const past1h = new Date(now - 3600_000).toISOString();
+
+    test('aggregates model windows by provider, picks newest observedAt with lower fraction tie-break, and ignores image models', () => {
+      const data = [
+        {
+          id: 'gemini-3.1-flash-image',
+          displayName: 'Gemini 3.1 Flash Image',
+          modelProvider: 'MODEL_PROVIDER_GOOGLE',
+          remainingFraction: 0.1,
+          windows: {
+            fiveHour: { remainingFraction: 0.1, resetTime: in2h, observedAt: now },
+          },
+        },
+        {
+          id: 'gemini-3.5-flash-high',
+          displayName: 'Gemini 3.5 Flash (High)',
+          modelProvider: 'MODEL_PROVIDER_GOOGLE',
+          remainingFraction: 0.8,
+          windows: {
+            fiveHour: { remainingFraction: 0.8, resetTime: in2h, observedAt: now - 60_000 },
+            weekly: { remainingFraction: 0.7, resetTime: in6d, observedAt: now },
+          },
+        },
+        {
+          id: 'gemini-3.1-pro-low',
+          displayName: 'Gemini 3.1 Pro (Low)',
+          modelProvider: 'MODEL_PROVIDER_GOOGLE',
+          remainingFraction: 0.9,
+          windows: {
+            fiveHour: { remainingFraction: 0.9, resetTime: in4h, observedAt: now },
+            weekly: { remainingFraction: 0.5, resetTime: in3d, observedAt: now },
+          },
+        },
+        {
+          id: 'claude-sonnet-4-6',
+          displayName: 'Claude Sonnet 4.6 (Thinking)',
+          modelProvider: 'MODEL_PROVIDER_ANTHROPIC',
+          remainingFraction: 0.6,
+          resetTime: in2h,
+        },
+        {
+          id: 'gpt-oss-120b-medium',
+          displayName: 'GPT-OSS 120B (Medium)',
+          remainingFraction: 0.4,
+          resetTime: in3d,
+        },
+      ];
+
+      const resolved = resolveProviderWindows(data, now);
+      assert.equal(resolved.Google.fiveHour.remainingFraction, 0.9);
+      assert.equal(resolved.Google.fiveHour.resetTime, in4h);
+      assert.equal(resolved.Google.weekly.remainingFraction, 0.5);
+      assert.equal(resolved.Google.weekly.resetTime, in3d);
+      assert.equal(resolved.Claude.fiveHour.remainingFraction, 0.6);
+      assert.equal(resolved.Claude.fiveHour.resetTime, in2h);
+      assert.equal(resolved.Claude.weekly.remainingFraction, 0.4);
+      assert.equal(resolved.Claude.weekly.resetTime, in3d);
+      assert.equal(resolved.Argon.fiveHour, null);
+      assert.equal(resolved.Argon.weekly, null);
+    });
+
+    test('applies authoritative providerQuota override while preserving non-expired model resetTime and ignoring expired overrides', () => {
+      const data = [
+        {
+          id: 'gemini-3.5-flash-high',
+          displayName: 'Gemini 3.5 Flash (High)',
+          modelProvider: 'MODEL_PROVIDER_GOOGLE',
+          remainingFraction: 0.7,
+          windows: {
+            fiveHour: { remainingFraction: 0.7, resetTime: in2h, observedAt: now },
+            weekly: { remainingFraction: 0.6, resetTime: in6d, observedAt: now },
+          },
+        },
+        {
+          id: 'claude-sonnet-4-6',
+          displayName: 'Claude Sonnet 4.6 (Thinking)',
+          modelProvider: 'MODEL_PROVIDER_ANTHROPIC',
+          remainingFraction: 0.8,
+          windows: {
+            fiveHour: { remainingFraction: 0.8, resetTime: in4h, observedAt: now },
+          },
+        },
+      ];
+      data.providerQuota = {
+        google: {
+          fiveHour: { remainingFraction: 0.92, resetTime: undefined },
+          weekly: { remainingFraction: 0.1, resetTime: past1h },
+        },
+        claude: {
+          fiveHour: { remainingFraction: 0.95, resetTime: in2h },
+          weekly: { remainingFraction: 0.88, resetTime: null },
+        },
+      };
+
+      const resolved = resolveProviderWindows(data, now);
+      assert.equal(resolved.Google.fiveHour.remainingFraction, 0.92);
+      assert.equal(resolved.Google.fiveHour.resetTime, in2h);
+      // Expired providerQuota.google.weekly must not override valid model window
+      assert.equal(resolved.Google.weekly.remainingFraction, 0.6);
+      assert.equal(resolved.Google.weekly.resetTime, in6d);
+      assert.equal(resolved.Claude.fiveHour.remainingFraction, 0.95);
+      assert.equal(resolved.Claude.fiveHour.resetTime, in2h);
+      assert.equal(resolved.Claude.weekly.remainingFraction, 0.88);
+      assert.equal(resolved.Claude.weekly.resetTime, null);
+    });
+
+    test('resolves Argon 5h, weekly, and combined windows accurately without leaking Argon into Google', () => {
+      const fiveHourOnly = Object.assign([], {
+        providerQuota: {
+          argon: { fiveHour: { remainingFraction: 0.75, resetTime: in2h } },
+        },
+      });
+      const r1 = resolveProviderWindows(fiveHourOnly, now);
+      assert.equal(r1.Argon.fiveHour.remainingFraction, 0.75);
+      assert.equal(r1.Argon.weekly, null);
+      assert.equal(r1.Google.fiveHour, null);
+
+      const bothWindows = Object.assign(
+        [
+          {
+            id: 'gemini-4-argon',
+            displayName: 'Gemini 4 Argon (Medium)',
+            modelProvider: 'MODEL_PROVIDER_GOOGLE',
+            remainingFraction: 0.5,
+          },
+        ],
+        {
+          providerQuota: {
+            argon: {
+              fiveHour: { remainingFraction: 0.8, resetTime: in2h },
+              weekly: { remainingFraction: 0.6, resetTime: in6d },
+            },
+          },
+        }
+      );
+      const r2 = resolveProviderWindows(bothWindows, now);
+      assert.equal(r2.Argon.fiveHour.remainingFraction, 0.8);
+      assert.equal(r2.Argon.weekly.remainingFraction, 0.6);
+      assert.equal(r2.Google.fiveHour, null);
+      assert.equal(r2.Google.weekly, null);
+
+      // Argon model without resetTime should populate weekly only, not fiveHour
+      const modelOnly = [
+        {
+          id: 'gemini-4-argon',
+          displayName: 'Gemini 4 Argon (Medium)',
+          modelProvider: 'MODEL_PROVIDER_GOOGLE',
+          remainingFraction: 0.55,
+        },
+      ];
+      const r3 = resolveProviderWindows(modelOnly, now);
+      assert.equal(r3.Argon.fiveHour, null);
+      assert.equal(r3.Argon.weekly.remainingFraction, 0.55);
+      assert.equal(r3.Argon.weekly.resetTime, null);
+    });
+
+    test('handles zero-epoch resetTime by preserving valid model resetTime and normalizing invalid resetTime to null', () => {
+      const data = [
+        {
+          id: 'gemini-3.5-flash-low',
+          displayName: 'Gemini 3.5 Flash (Low)',
+          modelProvider: 'MODEL_PROVIDER_GOOGLE',
+          remainingFraction: 0.85,
+          windows: {
+            fiveHour: { remainingFraction: 0.85, resetTime: in4h, observedAt: now },
+            weekly: { remainingFraction: 1, resetTime: '0001-01-01T00:00:00Z', observedAt: now },
+          },
+        },
+        {
+          id: 'claude-sonnet-4-6',
+          displayName: 'Claude Sonnet 4.6 (Thinking)',
+          modelProvider: 'MODEL_PROVIDER_ANTHROPIC',
+          remainingFraction: 1,
+          windows: {
+            fiveHour: { remainingFraction: 1, resetTime: '1970-01-01T00:00:00Z', observedAt: now },
+          },
+        },
+      ];
+      data.providerQuota = {
+        google: {
+          fiveHour: { remainingFraction: 0.85, resetTime: '1970-01-01T00:00:00Z' },
+          weekly: { remainingFraction: 1, resetTime: '0001-01-01T00:00:00Z' },
+        },
+        claude: {
+          fiveHour: { remainingFraction: 1, resetTime: '1970-01-01T00:00:00Z' },
+        },
+      };
+
+      const resolved = resolveProviderWindows(data, now);
+      assert.equal(resolved.Google.fiveHour.remainingFraction, 0.85);
+      assert.equal(resolved.Google.fiveHour.resetTime, in4h);
+      assert.equal(resolved.Google.weekly.remainingFraction, 1);
+      assert.equal(resolved.Google.weekly.resetTime, null);
+      assert.equal(resolved.Claude.fiveHour.remainingFraction, 1);
+      assert.equal(resolved.Claude.fiveHour.resetTime, null);
+
+      // Also when model windows alone carry zero-epoch resetTime without providerQuota
+      const modelOnlyZero = [
+        {
+          id: 'gemini-3.5-flash-low',
+          displayName: 'Gemini 3.5 Flash (Low)',
+          modelProvider: 'MODEL_PROVIDER_GOOGLE',
+          remainingFraction: 1,
+          windows: {
+            fiveHour: { remainingFraction: 1, resetTime: '1970-01-01T00:00:00Z', observedAt: now },
+          },
+        },
+      ];
+      const rModel = resolveProviderWindows(modelOnlyZero, now);
+      assert.equal(rModel.Google.fiveHour.remainingFraction, 1);
+      assert.equal(rModel.Google.fiveHour.resetTime, null);
+    });
+
+    test('handles null, undefined, empty array, and plain object with providerQuota safely', () => {
+      const empty = resolveProviderWindows(null, now);
+      assert.deepEqual(empty, {
+        Google: { fiveHour: null, weekly: null },
+        Claude: { fiveHour: null, weekly: null },
+        Argon: { fiveHour: null, weekly: null },
+      });
+
+      const objOnly = resolveProviderWindows(
+        { providerQuota: { google: { fiveHour: { remainingFraction: 0.5, resetTime: in2h } } } },
+        now
+      );
+      assert.equal(objOnly.Google.fiveHour.remainingFraction, 0.5);
+      assert.equal(objOnly.Google.fiveHour.resetTime, in2h);
+    });
+  });
+
+  describe('visibleColumnWidth and ANSI_STRIP_RE', () => {
+    test('measures ASCII, ANSI escapes, CJK, emoji, variation selectors, and ZWJ accurately', () => {
+      assert.equal(visibleColumnWidth(''), 0);
+      assert.equal(visibleColumnWidth(null), 0);
+      assert.equal(visibleColumnWidth(undefined), 0);
+      assert.equal(visibleColumnWidth('hello'), 5);
+      assert.equal(visibleColumnWidth('\x1b[36mhello\x1b[0m'), 5);
+      assert.equal('a\x1b[31mb\x1b[0mc'.replace(ANSI_STRIP_RE, ''), 'abc');
+
+      // CJK & fullwidth = 2, box drawing = 1
+      assert.equal(visibleColumnWidth('中文'), 4);
+      assert.equal(visibleColumnWidth('上下文 25% │ 周'), 15);
+
+      // Emoji in 0x1f300..0x1faff = 2
+      assert.equal(visibleColumnWidth('🚀'), 2);
+      assert.equal(visibleColumnWidth('🔥 status'), 9);
+      assert.equal(visibleColumnWidth('\x1b[32m🎉\x1b[0m ok'), 5);
+
+      // Variation selectors (0xfe0e, 0xfe0f) and ZWJ (0x200d) = 0
+      assert.equal(visibleColumnWidth('a\ufe0eb'), 2);
+      assert.equal(visibleColumnWidth('a\ufe0fb'), 2);
+      assert.equal(visibleColumnWidth('🖼️'), 2); // U+1F5BC (2) + U+FE0F (0)
+      assert.equal(visibleColumnWidth('a\u200db'), 2);
+      assert.equal(visibleColumnWidth('👨\u200d💻'), 4); // U+1F468 (2) + U+200D (0) + U+1F4BB (2)
     });
   });
 });

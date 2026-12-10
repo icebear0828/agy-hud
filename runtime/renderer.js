@@ -23,6 +23,7 @@ const {
   resolveLanguage,
 } = require('./renderer/lang.js');
 const { createQuotaRenderers } = require('./renderer/quota-render.js');
+const { renderAdaptiveHUD } = require('./renderer/adaptive.js');
 const { pickCriticalWindow, isValidResetTime } = require('./quota/models.js');
 const { getSessionCostUsd, formatUsd } = require('./cost.js');
 const { getCostTotals } = require('./daily-cost.js');
@@ -371,6 +372,28 @@ function renderHUD(state, agyData, config, quotaData, tierName, updateInfo) {
           tierName,
           quotaSource: state?.quotaSource || 'cache',
         }));
+
+  if (quotaStyle === 'adaptive') {
+    return renderAdaptiveHUD({
+      state, agyData, config, quotaData, updateInfo, display, unicode, useNerd, text,
+      colors: { reset, bold, dim, gray, blue, magenta, yellow, cyan, green, red },
+      thresholds: { warnThresh, critThresh },
+      glyph, nameWidth, divider, createProgressBar, truncateAndPad,
+      flags: {
+        showGitBranch, showTokenBar, showBreadcrumbs, showCurrentDir, showUsername,
+        showTurnCacheHitRate, showImageQuota, showQuotaCapacity, showQuotaBudget,
+        showCost, showDailyCost, showWeeklyCost, showSpeed,
+        showModeBadges: display.showModeBadges !== false,
+        showRuntimeBadges: display.showRuntimeBadges !== false,
+        compactPlanName: display.compactPlanName !== false,
+      },
+      metrics: {
+        usage, totalInput, ctxPercent, plan, rawModelName, modelName, currentDir, username,
+        costTotals, sessionCost, outputSpeed, turnCacheMetrics, isCacheSmoothApplied,
+        tokenTotal, detailParts, quotaCapacity,
+      },
+    });
+  }
 
   // In compact mode, find current model's quota and append to line 2
   let currentModelQuota = null;

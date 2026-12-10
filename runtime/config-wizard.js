@@ -15,11 +15,12 @@ const THEME_PRESETS = {
   'Amber Gold': { primary: 'yellow', secondary: 'gray', warning: 'cyan', critical: 'red' },
 };
 
-const QUOTA_STYLES = ['table', 'models', 'compact'];
+const QUOTA_STYLES = ['table', 'models', 'compact', 'adaptive'];
 const QUOTA_STYLE_LABELS = {
   table: 'Table',
   models: 'Models',
   compact: 'Compact',
+  adaptive: 'Adaptive',
 };
 
 const LANGUAGE_CYCLE = [undefined, 'en', 'zh'];
@@ -637,6 +638,8 @@ module.exports = {
   applyWizardKey,
   renderWizardScreen,
   THEME_PRESETS,
+  QUOTA_STYLES,
+  QUOTA_STYLE_LABELS,
   mockState,
   mockAgyData,
   mockQuotaData,

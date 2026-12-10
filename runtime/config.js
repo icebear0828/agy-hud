@@ -26,6 +26,9 @@ const DEFAULT_CONFIG = {
     showWeeklyCost: false,
     showQuotaBudget: true,
     showQuotaCapacity: true,
+    showModeBadges: true,
+    showRuntimeBadges: true,
+    compactPlanName: true,
   },
   thresholds: {
     warning: 0.7,

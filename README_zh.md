@@ -14,7 +14,7 @@
 
 ## 显示效果
 
-agy-hud 支持三种额度（Quota）显示模式：**Table 模式**（默认）、**Compact（紧凑）模式**（内联额度 + 按 Provider 分组迷你条）与 **Models 模式**（单模型双列对比）。
+agy-hud 支持四种额度（Quota）显示模式：**Table 模式**（默认）、**Compact（紧凑）模式**（内联额度 + 按 Provider 分组迷你条）、**Models 模式**（单模型双列对比）与 **Adaptive（自适应）模式**（可选开启的宽度自适应无框两行排版，兼容 `cmux` 及窄/宽终端）。
 
 ### Table 模式（默认）
 按 Provider 汇聚 2×2 展示配额周期（`Google 5h/week` 与 `Claude 5h/week`，存在独立池时自动追加 `Argon` 行），并在底部同时展示 **与模型/缓存率无关的配额池可用美元预算（`≈ 可用费用`）** 与 **当前模型等效 Token 容量（`≈ 估算`）**，结合每日自动同步的上游 Gemini 官方费率与 `transcript.jsonl` 逐轮真实累计账本，切换模型时总额度费用保持恒定、Token 容量自动按单价换算。
@@ -38,6 +38,14 @@ icebear2451@gmail.com │ agy-hud │ ⎇ main │ Gemini 4 Carbon(H) │ Google
 ⚿ Tokens 29.2M │ ⛁ 224.6k/1M [██░░░░░░░░] 22% │ Quota: 49% ~4d9h (~$362.25/$732.44 · ~1.2B/2.4B)
 1 MEMORY.md │ 1 hooks
 Anthropic: Opus███ Sonnet███ │ OpenAI: GPT███ │ Google: Carbon██░
+```
+
+### Adaptive（自适应）模式（可选）
+面向 `cmux` 及不同列宽终端设计的宽度自适应两行排版：第一行为纯文本元数据（模型、会话模式徽章、目录/Git、精简套餐名与运行时角标），第二行为单行无边框统一进度条（上下文窗口 + 各 Provider 5h/周配额），并根据终端宽度（或 `display.maxWidth`）自动整洁折行。
+
+```
+[Neon ◑ xhigh] [plan] │ my-repo git:(main) │ Ultra │ 1 agent · 2 bg
+Context ████░░░░ 25% (250k/1M) │ Google 5h ███████░ 85% · wk ███████░ 90% │ Claude 5h ████████ 100% · wk ████░░░░ 50%
 ```
 
 ### 布局结构说明
@@ -216,6 +224,9 @@ powershell -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.c
     "showQuotaCapacity": true,
     "showTurnCacheHitRate": false,
     "showImageQuota": false,
+    "showModeBadges": true,
+    "showRuntimeBadges": true,
+    "compactPlanName": true,
     "showSpeed": false,
     "showCost": false,
     "showDailyCost": false,
@@ -235,7 +246,11 @@ powershell -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.c
 ### 配置项说明
 - **`theme`**：定制 HUD 各组件的前景颜色（`primary`、`secondary`、`warning`、`critical`）。支持终端 ANSI 标准色（`green`、`gray`、`yellow`、`red`、`blue`、`magenta`、`cyan`）。
 - **`display`**：
-  - `quotaStyle`：额度显示样式，可选 `"table"`（默认 2×2 Provider 表格）、`"compact"`（内联单模型额度 + 迷你进度条）或 `"models"`（单模型双列对齐）。
+  - `quotaStyle`：额度显示样式，可选 `"table"`（默认 2×2 Provider 表格）、`"compact"`（内联单模型额度 + 迷你进度条）、`"models"`（单模型双列对齐）或 `"adaptive"`（宽度自适应两行排版：纯文本元数据行 + 单行无边框统一进度条，兼容 cmux 等终端并支持模式/运行时徽章及 `maxWidth`）。
+  - `showModeBadges`：在 `"adaptive"` 模式下显示会话模式徽章（`[plan]`、`[auto]`、`[accept-edits]`、`[sandbox]`、`@agent`、`[vim]`，默认 `true`）。
+  - `showRuntimeBadges`：在 `"adaptive"` 模式下显示运行时状态角标（`agents`、`bg`、`art`、`queued`、`confirm?`、`>200k`，默认 `true`）。
+  - `compactPlanName`：在 `"adaptive"` 模式下精简订阅档位名称（如 `Google AI Ultra` → `Ultra`，默认 `true`）。
+  - `maxWidth`：`"adaptive"` 模式手动指定折行宽度（省略时自动检测终端列宽）。
   - `showTokenBar`：是否展示第 2 行 Token 用量明细。
   - `showBreadcrumbs`：是否展示工作区记忆文件/面包屑。
   - `showGitBranch`：是否显示当前 Git 分支。
