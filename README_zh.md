@@ -217,6 +217,7 @@ powershell -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.c
     "showTokenBar": true,
     "showBreadcrumbs": true,
     "showGitBranch": true,
+    "showGitStatus": true,
     "showCurrentDir": true,
     "showUsername": true,
     "username": "",
@@ -254,6 +255,7 @@ powershell -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.c
   - `showTokenBar`：是否展示第 2 行 Token 用量明细。
   - `showBreadcrumbs`：是否展示工作区记忆文件/面包屑。
   - `showGitBranch`：是否显示当前 Git 分支。
+  - `showGitStatus`：是否在分支旁显示工作区状态角标（`+` 已暂存、`*` 已修改、`?` 未跟踪、`↑N`/`↓N` 领先/落后提交数，默认 `true`）。
   - `showCurrentDir`：是否显示当前工作目录名。
   - `showUsername`：是否在第一行显示活跃账号邮箱/用户名。
   - `username`：自定义显示名称以覆盖登录邮箱或系统用户名。

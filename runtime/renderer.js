@@ -13,6 +13,7 @@ const {
   modelIncludesCacheInInput,
   calculateTurnCacheMetrics,
   formatTurnCacheBadge,
+  formatGitStatusSuffix,
   sanitizeTerminalText,
   formatTokens,
   formatDuration,
@@ -61,6 +62,7 @@ function renderHUD(state, agyData, config, quotaData, tierName, updateInfo) {
   }
 
   const showGitBranch = display.showGitBranch !== false;
+  const showGitStatus = display.showGitStatus !== false;
   const showTokenBar = display.showTokenBar !== false;
   const showBreadcrumbs = display.showBreadcrumbs !== false;
   const showCurrentDir = display.showCurrentDir !== false;
@@ -158,7 +160,14 @@ function renderHUD(state, agyData, config, quotaData, tierName, updateInfo) {
     if (config.icons.model !== undefined) modelIcon = sanitizeIcon(config.icons.model);
   }
 
-  const branchName = `${blue}${branchIcon}${sanitizeTerminalText(state.branch || 'unknown', 80)}${reset}`;
+  const gitStatusSuffix = formatGitStatusSuffix(state.gitStatus, {
+    showGitStatus,
+    unicode,
+    colors: { green, yellow, cyan, dim, reset },
+  });
+  const branchName = state.branch === null
+    ? ''
+    : `${blue}${branchIcon}${sanitizeTerminalText(state.branch || 'unknown', 80)}${reset}${gitStatusSuffix}`;
 
   // Data extraction
   const usage = agyData?.context_window || {};
@@ -211,7 +220,7 @@ function renderHUD(state, agyData, config, quotaData, tierName, updateInfo) {
     `${green}${modelName}${reset}`,
     `${magenta}${plan}${reset}`,
   ];
-  if (showGitBranch) line1Parts.unshift(branchName);
+  if (showGitBranch && branchName) line1Parts.unshift(branchName);
   const currentDir = sanitizeTerminalText(state.currentDir || '', 80);
   if (showCurrentDir && currentDir) {
     line1Parts.unshift(`${blue}${currentDir}${reset}`);
@@ -380,7 +389,7 @@ function renderHUD(state, agyData, config, quotaData, tierName, updateInfo) {
       thresholds: { warnThresh, critThresh },
       glyph, nameWidth, divider, createProgressBar, truncateAndPad,
       flags: {
-        showGitBranch, showTokenBar, showBreadcrumbs, showCurrentDir, showUsername,
+        showGitBranch, showGitStatus, showTokenBar, showBreadcrumbs, showCurrentDir, showUsername,
         showTurnCacheHitRate, showImageQuota, showQuotaCapacity, showQuotaBudget,
         showCost, showDailyCost, showWeeklyCost, showSpeed,
         showModeBadges: display.showModeBadges !== false,

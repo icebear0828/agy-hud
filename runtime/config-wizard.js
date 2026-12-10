@@ -57,6 +57,13 @@ const _wizardWeeklyEst = {
 
 const mockState = {
   branch: 'main',
+  gitStatus: {
+    staged: true,
+    modified: true,
+    untracked: false,
+    ahead: 1,
+    behind: 0,
+  },
   currentDir: 'my-project',
   username: 'dev@example.com',
   steps: 12,
@@ -337,6 +344,14 @@ function buildMenuItems(wizardState, callbacks = {}) {
       getValue: () => (config.display.showGitBranch !== false ? 'Enabled' : 'Disabled'),
       toggle: () => {
         config.display.showGitBranch = config.display.showGitBranch !== false ? false : true;
+      },
+    },
+    {
+      key: 'showGitStatus',
+      label: 'Show Git Status',
+      getValue: () => (config.display.showGitStatus !== false ? 'Enabled' : 'Disabled'),
+      toggle: () => {
+        config.display.showGitStatus = config.display.showGitStatus !== false ? false : true;
       },
     },
     {

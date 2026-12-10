@@ -74,6 +74,47 @@ describe('renderer / line composition', () => {
     const outputAscii = renderHUD(state, agyData, { display: { useNerdFonts: false, unicode: false } }, [], 'tier', updateInfo);
     assert.match(outputAscii, /\[UP\] v1\.2\.3/);
   });
+
+  test('renders git working-tree status flags and ahead/behind counts in Unicode and ASCII, respects showGitStatus, and omits null branch', () => {
+    const state = {
+      steps: 1,
+      branch: 'feat/status',
+      gitStatus: { staged: true, modified: true, untracked: true, ahead: 2, behind: 1 },
+    };
+    const agyData = {
+      context_window: { total_input_tokens: 0, total_output_tokens: 0, used_percentage: 0 },
+    };
+
+    const uni = renderHUD(state, agyData, { display: { showGitStatus: true, unicode: true, useNerdFonts: false } })
+      .replace(/\x1b\[[0-9;]*m/g, '');
+    assert.match(uni, /⎇ feat\/status\+\*\? ↑2↓1/);
+
+    const asc = renderHUD(state, agyData, { display: { showGitStatus: true, unicode: false, useNerdFonts: false } })
+      .replace(/\x1b\[[0-9;]*m/g, '');
+    assert.match(asc, /\[B\] feat\/status\+\*\? \^2v1/);
+    assert.doesNotMatch(asc, /[^\x00-\x7f]/);
+
+    const disabled = renderHUD(state, agyData, { display: { showGitStatus: false, unicode: false, useNerdFonts: false } })
+      .replace(/\x1b\[[0-9;]*m/g, '');
+    assert.match(disabled, /\[B\] feat\/status/);
+    assert.doesNotMatch(disabled, /\+\*\?/);
+    assert.doesNotMatch(disabled, /\^2v1/);
+
+    const clean = renderHUD(
+      { steps: 1, branch: 'main', gitStatus: { staged: false, modified: false, untracked: false, ahead: 0, behind: 0 } },
+      agyData,
+      { display: { showGitStatus: true, unicode: false, useNerdFonts: false } }
+    ).replace(/\x1b\[[0-9;]*m/g, '');
+    assert.match(clean, /\[B\] main \|/);
+
+    const nonGit = renderHUD(
+      { steps: 1, branch: null, gitStatus: null },
+      agyData,
+      { display: { unicode: false, useNerdFonts: false } }
+    ).replace(/\x1b\[[0-9;]*m/g, '');
+    assert.doesNotMatch(nonGit, /\[B\]/);
+    assert.doesNotMatch(nonGit, /unknown/);
+  });
 });
 
 describe('renderer / metadata line', () => {

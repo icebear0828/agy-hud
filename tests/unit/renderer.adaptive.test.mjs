@@ -754,4 +754,75 @@ describe('adaptive / feature parity & bug fixes', () => {
     assert.doesNotMatch(asciiOut, /[^\x00-\x7f]/);
     assert.match(asciiOut, /repo git:\(main\)/);
   });
+
+  test('renders git working-tree status suffix in adaptive mode across default, Nerd Font, custom icon, ASCII, showGitStatus:false, clean, and null branch', () => {
+    const agyData = {
+      model: { display_name: 'Gemini 4 Neon (XHigh)' },
+      context_window: { total_input_tokens: 1000, total_output_tokens: 200, context_window_size: 1_000_000, used_percentage: 10 },
+    };
+    const dirtyState = {
+      steps: 1,
+      branch: 'feat/status',
+      currentDir: 'repo',
+      gitStatus: { staged: true, modified: true, untracked: true, ahead: 2, behind: 1 },
+    };
+
+    // Default Unicode adaptive format
+    const uni = stripAnsi(renderHUD(dirtyState, agyData, {
+      language: 'en',
+      display: { quotaStyle: 'adaptive', maxWidth: 200, unicode: true, useNerdFonts: false, showGitStatus: true, showQuotaBudget: false, showQuotaCapacity: false },
+    }, null, 'Pro'));
+    assert.match(uni, /repo git:\(feat\/status\)\+\*\? ↑2↓1/);
+
+    // ASCII adaptive format (strictly 7-bit ASCII)
+    const asc = stripAnsi(renderHUD(dirtyState, agyData, {
+      language: 'en',
+      display: { quotaStyle: 'adaptive', maxWidth: 200, unicode: false, useNerdFonts: false, showGitStatus: true, showQuotaBudget: false, showQuotaCapacity: false },
+    }, null, 'Pro'));
+    assert.match(asc, /repo git:\(feat\/status\)\+\*\? \^2v1/);
+    assert.doesNotMatch(asc, /[^\x00-\x7f]/);
+
+    // Nerd Font adaptive format
+    const nerd = stripAnsi(renderHUD(dirtyState, agyData, {
+      language: 'en',
+      display: { quotaStyle: 'adaptive', maxWidth: 200, unicode: true, useNerdFonts: true, showGitStatus: true, showQuotaBudget: false, showQuotaCapacity: false },
+    }, null, 'Pro'));
+    assert.match(nerd, /\u{e725} feat\/status\+\*\? ↑2↓1/u);
+
+    // Custom config.icons.branch
+    const customIcon = stripAnsi(renderHUD(dirtyState, agyData, {
+      language: 'en',
+      icons: { branch: 'br: ' },
+      display: { quotaStyle: 'adaptive', maxWidth: 200, unicode: true, useNerdFonts: false, showGitStatus: true, showQuotaBudget: false, showQuotaCapacity: false },
+    }, null, 'Pro'));
+    assert.match(customIcon, /br: feat\/status\+\*\? ↑2↓1/);
+
+    // showGitStatus: false hides suffix
+    const disabled = stripAnsi(renderHUD(dirtyState, agyData, {
+      language: 'en',
+      display: { quotaStyle: 'adaptive', maxWidth: 200, unicode: true, useNerdFonts: false, showGitStatus: false, showQuotaBudget: false, showQuotaCapacity: false },
+    }, null, 'Pro'));
+    assert.match(disabled, /repo git:\(feat\/status\)/);
+    assert.doesNotMatch(disabled, /\+\*\?|↑2|↓1/);
+
+    // Clean repo unchanged
+    const clean = stripAnsi(renderHUD(
+      { steps: 1, branch: 'main', currentDir: 'repo', gitStatus: { staged: false, modified: false, untracked: false, ahead: 0, behind: 0 } },
+      agyData,
+      { language: 'en', display: { quotaStyle: 'adaptive', maxWidth: 200, unicode: true, showGitStatus: true, showQuotaBudget: false, showQuotaCapacity: false } },
+      null,
+      'Pro'
+    ));
+    assert.match(clean, /repo git:\(main\) │/);
+
+    // state.branch === null omits branch and status cleanly
+    const nullBranch = stripAnsi(renderHUD(
+      { steps: 1, branch: null, currentDir: 'repo', gitStatus: { staged: true, modified: true, untracked: true, ahead: 2, behind: 1 } },
+      agyData,
+      { language: 'en', display: { quotaStyle: 'adaptive', maxWidth: 200, unicode: true, showGitStatus: true, showQuotaBudget: false, showQuotaCapacity: false } },
+      null,
+      'Pro'
+    ));
+    assert.doesNotMatch(nullBranch, /git:\(|\+\*\?|↑2|unknown/);
+  });
 });

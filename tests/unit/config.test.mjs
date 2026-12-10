@@ -59,6 +59,8 @@ test('DEFAULT_CONFIG uses theme object and includes adaptive/capacity/budget dis
   assert.equal(typeof DEFAULT_CONFIG.theme, 'object');
   assert.notEqual(DEFAULT_CONFIG.theme, null);
   assert.equal(DEFAULT_CONFIG.theme.primary, 'green');
+  assert.equal(DEFAULT_CONFIG.display.showGitBranch, true);
+  assert.equal(DEFAULT_CONFIG.display.showGitStatus, true);
   assert.equal(DEFAULT_CONFIG.display.showQuotaCapacity, true);
   assert.equal(DEFAULT_CONFIG.display.showQuotaBudget, true);
   assert.equal(DEFAULT_CONFIG.display.showModeBadges, true);
@@ -77,6 +79,8 @@ test('bundled plugin config omits display.unicode and display.maxWidth and enabl
     const rawBundled = JSON.parse(fs.readFileSync(getBundledConfigPath(), 'utf8'));
     assert.equal(rawBundled.display.unicode, undefined);
     assert.equal(rawBundled.display.maxWidth, undefined);
+    assert.equal(rawBundled.display.showGitBranch, true);
+    assert.equal(rawBundled.display.showGitStatus, true);
     assert.equal(rawBundled.display.showQuotaCapacity, true);
     assert.equal(rawBundled.display.showQuotaBudget, true);
     assert.equal(rawBundled.display.showModeBadges, true);
@@ -86,6 +90,8 @@ test('bundled plugin config omits display.unicode and display.maxWidth and enabl
     const config = await withEnv({ AGY_HUD_DATA_DIR: dataDir }, () => loadConfig(workspace));
     assert.equal(config.display.unicode, undefined);
     assert.equal(config.display.maxWidth, undefined);
+    assert.equal(config.display.showGitBranch, true);
+    assert.equal(config.display.showGitStatus, true);
     assert.equal(config.display.showQuotaCapacity, true);
     assert.equal(config.display.showQuotaBudget, true);
     assert.equal(config.display.showModeBadges, true);
@@ -153,6 +159,8 @@ test('loadConfig accepts explicit cwd and deep-merges bundled, global, and local
     assert.equal(config.display.columnWidth, 45);
     assert.equal(config.display.quotaStyle, 'compact');
     assert.equal(config.display.showSpeed, true);
+    assert.equal(config.display.showGitBranch, true);
+    assert.equal(config.display.showGitStatus, true);
     assert.equal(config.display.showQuotaCapacity, true);
     assert.equal(config.display.showTokenBar, true);
     assert.equal(config.display.unicode, undefined);
@@ -181,6 +189,8 @@ test('loadConfig falls back to merged global config when local JSON is corrupt',
     assert.equal(config.theme.critical, 'red');
     assert.equal(config.display.quotaStyle, 'models');
     assert.equal(config.display.showCost, true);
+    assert.equal(config.display.showGitBranch, true);
+    assert.equal(config.display.showGitStatus, true);
     assert.equal(config.display.showQuotaCapacity, true);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });

@@ -15,6 +15,7 @@ const {
   formatDuration,
   formatQuotaPercent,
   formatTurnCacheBadge,
+  formatGitStatusSuffix,
 } = require('./format.js');
 const { resolveSafeExecutable } = require('../paths.js');
 const { isValidResetTime } = require('../quota/models.js');
@@ -191,6 +192,7 @@ function renderAdaptiveHUD(ctx) {
   const critRemPct = Math.round((1 - critThresh) * 10000) / 100;
 
   const showGitBranch = flags.showGitBranch !== false;
+  const showGitStatus = flags.showGitStatus !== false;
   const showTokenBar = flags.showTokenBar !== false;
   const showBreadcrumbs = flags.showBreadcrumbs !== false;
   const showCurrentDir = flags.showCurrentDir !== false;
@@ -303,17 +305,23 @@ function renderAdaptiveHUD(ctx) {
     : '';
   const adaptiveBranch = rawBranch ? truncateText(rawBranch, 28, glyph.ellipsis) : '';
 
+  const gitStatusSuffix = formatGitStatusSuffix(state?.gitStatus, {
+    showGitStatus,
+    unicode,
+    colors: { green, yellow, cyan, dim, reset },
+  });
+
   let branchPart = '';
   if (showGitBranch && adaptiveBranch) {
     if (config?.icons?.branch !== undefined) {
       const customBranchIcon = sanitizeTerminalText(config.icons.branch, 8);
       branchPart = customBranchIcon
-        ? `${magenta}${customBranchIcon}${cyan}${adaptiveBranch}${reset}`
-        : `${cyan}${adaptiveBranch}${reset}`;
+        ? `${magenta}${customBranchIcon}${cyan}${adaptiveBranch}${reset}${gitStatusSuffix}`
+        : `${cyan}${adaptiveBranch}${reset}${gitStatusSuffix}`;
     } else if (allowNerd) {
-      branchPart = `${magenta}\u{e725} ${cyan}${adaptiveBranch}${reset}`;
+      branchPart = `${magenta}\u{e725} ${cyan}${adaptiveBranch}${reset}${gitStatusSuffix}`;
     } else {
-      branchPart = `${magenta}git:(${cyan}${adaptiveBranch}${magenta})${reset}`;
+      branchPart = `${magenta}git:(${cyan}${adaptiveBranch}${magenta})${reset}${gitStatusSuffix}`;
     }
   }
 

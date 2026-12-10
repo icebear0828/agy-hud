@@ -514,6 +514,303 @@ function scanBrainTranscriptSteps(rootDir, minMtimeMs = 0) {
   return scanBrainTranscriptsIncremental(rootDir, minMtimeMs, null).changed;
 }
 
+/**
+ * Pure parser for `git status --porcelain=v2 --branch` stdout.
+ * Handles `\n` and `\r\n`, detached HEAD (`@<7-hex>` or `'HEAD'`), unborn HEAD
+ * (`# branch.oid (initial)`), ahead/behind (`# branch.ab +N -M`), ordinary (`1`),
+ * rename/copy (`2`), unmerged conflict (`u`), and untracked (`?`) entries.
+ *
+ * @param {string} output
+ * @returns {{ branch: string|null, status: { staged: boolean, modified: boolean, untracked: boolean, ahead: number, behind: number }|null }}
+ */
+function parseGitStatusPorcelainV2(output) {
+  if (typeof output !== 'string' || !output) {
+    return { branch: null, status: null };
+  }
+
+  let branch = null;
+  let oid = null;
+  let ahead = 0;
+  let behind = 0;
+  let staged = false;
+  let modified = false;
+  let untracked = false;
+
+  for (const rawLine of output.split(/\r?\n/)) {
+    if (!rawLine) continue;
+    if (rawLine.startsWith('# branch.head ')) {
+      branch = rawLine.slice('# branch.head '.length).trim();
+    } else if (rawLine.startsWith('# branch.oid ')) {
+      oid = rawLine.slice('# branch.oid '.length).trim();
+    } else if (rawLine.startsWith('# branch.ab ')) {
+      const match = /^# branch\.ab \+(\d+)\s+-(\d+)/.exec(rawLine);
+      if (match) {
+        ahead = parseInt(match[1], 10) || 0;
+        behind = parseInt(match[2], 10) || 0;
+      }
+    } else if (rawLine.startsWith('1 ') || rawLine.startsWith('2 ') || rawLine.startsWith('u ')) {
+      const x = rawLine[2];
+      const y = rawLine[3];
+      if (x && x !== '.' && x !== ' ') staged = true;
+      if (y && y !== '.' && y !== ' ') modified = true;
+    } else if (rawLine.startsWith('? ')) {
+      untracked = true;
+    }
+  }
+
+  if (branch === '(detached)') {
+    branch = oid && /^[0-9a-f]{7,64}$/i.test(oid) ? `@${oid.slice(0, 7)}` : 'HEAD';
+  }
+
+  const normalizedBranch = branch || null;
+  return {
+    branch: normalizedBranch,
+    status: normalizedBranch ? { staged, modified, untracked, ahead, behind } : null,
+  };
+}
+
+/**
+ * Resolve `.git` and common directory metadata without spawning a subprocess.
+ * Respects `GIT_DIR` / `GIT_COMMON_DIR` when set; otherwise walks upward from
+ * `path.resolve(cwd)` handling both standard `.git` directories and worktree /
+ * submodule `.git` pointer files (`gitdir: ...`) plus `commondir`.
+ *
+ * @param {string} cwd
+ * @returns {{ gitDir: string, commonDir: string }|null}
+ */
+function resolveGitRepoFast(cwd) {
+  const baseDir = path.resolve(cwd || process.cwd());
+  const envGitDir = typeof process.env.GIT_DIR === 'string' ? process.env.GIT_DIR.trim() : '';
+  const envCommonDir = typeof process.env.GIT_COMMON_DIR === 'string' ? process.env.GIT_COMMON_DIR.trim() : '';
+
+  const resolveCommonDir = (gitDir) => {
+    if (envCommonDir) {
+      return path.isAbsolute(envCommonDir) ? envCommonDir : path.resolve(baseDir, envCommonDir);
+    }
+    try {
+      const commonDirFile = path.join(gitDir, 'commondir');
+      if (fs.existsSync(commonDirFile)) {
+        const raw = fs.readFileSync(commonDirFile, 'utf8').trim();
+        if (raw) {
+          return path.isAbsolute(raw) ? raw : path.resolve(gitDir, raw);
+        }
+      }
+    } catch {}
+    return gitDir;
+  };
+
+  if (envGitDir) {
+    const gitDir = path.isAbsolute(envGitDir) ? envGitDir : path.resolve(baseDir, envGitDir);
+    try {
+      if (fs.statSync(gitDir).isDirectory()) {
+        return { gitDir, commonDir: resolveCommonDir(gitDir) };
+      }
+    } catch {}
+    return null;
+  }
+
+  let dir = baseDir;
+  while (true) {
+    const dotGit = path.join(dir, '.git');
+    let stat = null;
+    try {
+      stat = fs.statSync(dotGit);
+    } catch {}
+
+    if (stat) {
+      let gitDir = null;
+      if (stat.isDirectory()) {
+        gitDir = dotGit;
+      } else if (stat.isFile()) {
+        try {
+          const content = fs.readFileSync(dotGit, 'utf8');
+          const match = /^gitdir:\s*(.+)$/im.exec(content);
+          if (match && match[1]) {
+            const target = match[1].trim();
+            const resolved = path.isAbsolute(target) ? target : path.resolve(dir, target);
+            if (fs.statSync(resolved).isDirectory()) {
+              gitDir = resolved;
+            }
+          }
+        } catch {}
+      }
+
+      if (gitDir) {
+        return { gitDir, commonDir: resolveCommonDir(gitDir) };
+      }
+    }
+
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+
+  return null;
+}
+
+/**
+ * Read the current branch or detached OID directly from `<gitDir>/HEAD`
+ * without spawning a git subprocess.
+ *
+ * @param {string} gitDir
+ * @returns {string|null}
+ */
+function readGitHeadBranchFast(gitDir) {
+  if (!gitDir) return null;
+  try {
+    const headPath = path.join(gitDir, 'HEAD');
+    if (!fs.existsSync(headPath)) return null;
+    const head = fs.readFileSync(headPath, 'utf8').trim();
+    if (!head) return null;
+
+    const refMatch = /^ref:\s*(.+)$/i.exec(head);
+    if (refMatch && refMatch[1]) {
+      const refTarget = refMatch[1].trim();
+      if (!refTarget) return null;
+      if (refTarget.startsWith('refs/heads/')) {
+        return refTarget.slice('refs/heads/'.length) || null;
+      }
+      return refTarget;
+    }
+
+    if (/^[0-9a-f]{7,64}$/i.test(head)) {
+      return `@${head.slice(0, 7)}`;
+    }
+  } catch {}
+  return null;
+}
+
+function configFileHasHooksPath(filePath) {
+  if (!filePath) return false;
+  try {
+    if (!fs.existsSync(filePath)) return false;
+    const content = fs.readFileSync(filePath, 'utf8');
+    for (const line of content.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith(';')) continue;
+      if (/\bhooksPath\s*=/i.test(trimmed)) return true;
+    }
+  } catch {}
+  return false;
+}
+
+/**
+ * Check repo-local, worktree-local, and global git configs for `core.hooksPath`
+ * so normal repositories avoid an extra `git rev-parse --git-path hooks` call.
+ *
+ * @param {string} commonDir
+ * @param {string} [gitDir]
+ * @returns {boolean}
+ */
+function hasCustomHooksPath(commonDir, gitDir) {
+  const candidates = [];
+  if (commonDir) candidates.push(path.join(commonDir, 'config'));
+  if (gitDir) candidates.push(path.join(gitDir, 'config.worktree'));
+
+  if (typeof process.env.GIT_CONFIG_GLOBAL === 'string') {
+    const globalOverride = process.env.GIT_CONFIG_GLOBAL.trim();
+    if (globalOverride) candidates.push(globalOverride);
+  } else {
+    const home = process.env.HOME || process.env.USERPROFILE || os.homedir();
+    if (home) candidates.push(path.join(home, '.gitconfig'));
+    const xdgConfigHome = process.env.XDG_CONFIG_HOME || (home ? path.join(home, '.config') : '');
+    if (xdgConfigHome) candidates.push(path.join(xdgConfigHome, 'git', 'config'));
+  }
+
+  for (const filePath of candidates) {
+    if (configFileHasHooksPath(filePath)) return true;
+  }
+  return false;
+}
+
+function isNonGitVcsType(vcsType) {
+  if (!vcsType) return false;
+  if (typeof vcsType === 'string') {
+    const normalized = vcsType.trim().toLowerCase();
+    return Boolean(normalized && normalized !== 'git');
+  }
+  return vcsType !== 'git';
+}
+
+/**
+ * Query Git branch and optional working-tree status while keeping a strict
+ * subprocess budget:
+ * - 0 subprocesses for non-git VCS (`vcsType !== 'git'`)
+ * - 0 subprocesses outside Git repositories
+ * - 0 subprocesses when `includeStatus` is false (reads `.git/HEAD` directly)
+ * - At most 1 subprocess (`git --no-optional-locks status --porcelain=v2 --branch --untracked-files=normal`)
+ *   when `includeStatus` is true, falling back to `.git/HEAD` on error/timeout.
+ *
+ * @param {string} cwd
+ * @param {{ includeStatus?: boolean, vcsType?: string|null, timeoutMs?: number, execFileSync?: Function }} [opts]
+ * @returns {{ branch: string|null, status: { staged: boolean, modified: boolean, untracked: boolean, ahead: number, behind: number }|null, gitPath: string|null, isGitRepo: boolean, repo?: { gitDir: string, commonDir: string } }}
+ */
+function getGitInfo(cwd, { includeStatus = true, vcsType = null, timeoutMs = 500, execFileSync: execFileSyncFn = execFileSync } = {}) {
+  if (isNonGitVcsType(vcsType)) {
+    return { branch: null, status: null, gitPath: null, isGitRepo: false };
+  }
+
+  const repo = resolveGitRepoFast(cwd);
+  if (!repo) {
+    return { branch: null, status: null, gitPath: null, isGitRepo: false };
+  }
+
+  if (!includeStatus) {
+    return {
+      branch: readGitHeadBranchFast(repo.gitDir),
+      status: null,
+      gitPath: null,
+      isGitRepo: true,
+      repo,
+    };
+  }
+
+  let gitPath = null;
+  try {
+    gitPath = resolveSafeExecutable('git');
+  } catch {}
+
+  if (!gitPath) {
+    return {
+      branch: readGitHeadBranchFast(repo.gitDir),
+      status: null,
+      gitPath: null,
+      isGitRepo: true,
+      repo,
+    };
+  }
+
+  try {
+    const out = execFileSyncFn(
+      gitPath,
+      ['--no-optional-locks', 'status', '--porcelain=v2', '--branch', '--untracked-files=normal'],
+      {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        cwd,
+        timeout: timeoutMs,
+        maxBuffer: 2 * 1024 * 1024,
+      }
+    );
+    const parsed = parseGitStatusPorcelainV2(out);
+    return {
+      branch: parsed.branch || readGitHeadBranchFast(repo.gitDir),
+      status: parsed.status,
+      gitPath,
+      isGitRepo: true,
+      repo,
+    };
+  } catch {
+    return {
+      branch: readGitHeadBranchFast(repo.gitDir),
+      status: null,
+      gitPath,
+      isGitRepo: true,
+      repo,
+    };
+  }
+}
+
 async function getSessionState(transcriptPath, customCwd = null, options = {}) {
   let steps = 0;
   let branch = 'main';
@@ -692,37 +989,49 @@ async function getSessionState(transcriptPath, customCwd = null, options = {}) {
   }
 
   const cwd = customCwd || process.cwd();
+  const display = options?.config?.display || {};
+  const vcsType = options?.agyData?.vcs?.type || null;
+  const isNonGitVcs = isNonGitVcsType(vcsType);
+  const showGitBranch = display.showGitBranch !== false;
+  const showGitStatus = display.showGitStatus !== false;
+  const execFileSyncFn = typeof options?.execFileSync === 'function' ? options.execFileSync : execFileSync;
+  let gitStatus = null;
+  let hooksDir = null;
 
-  // Single combined git rev-parse for both hooks path and branch name (with timeout).
-  let hooksDir = path.join(cwd, '.git', 'hooks');
-  try {
-    gitPath = resolveSafeExecutable('git');
-    if (gitPath) {
-      const gitOutput = execFileSync(gitPath, ['rev-parse', '--git-path', 'hooks', '--abbrev-ref', 'HEAD'], {
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-        cwd,
-        timeout: 1000,
-      });
-      const gitLines = gitOutput.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-      if (gitLines[0]) {
-        hooksDir = path.isAbsolute(gitLines[0])
-          ? gitLines[0]
-          : path.resolve(cwd, gitLines[0]);
+  if (isNonGitVcs) {
+    branch = null;
+    gitStatus = null;
+  } else {
+    const info = getGitInfo(cwd, {
+      includeStatus: showGitBranch && showGitStatus,
+      vcsType,
+      execFileSync: execFileSyncFn,
+    });
+    gitPath = info.gitPath;
+    if (info.branch) branch = info.branch;
+    gitStatus = info.status;
+
+    if (info.repo) {
+      hooksDir = path.join(info.repo.commonDir, 'hooks');
+      if (hasCustomHooksPath(info.repo.commonDir, info.repo.gitDir)) {
+        try {
+          if (!gitPath) gitPath = resolveSafeExecutable('git');
+          if (gitPath) {
+            const hooksOut = execFileSyncFn(gitPath, ['rev-parse', '--git-path', 'hooks'], {
+              encoding: 'utf8',
+              stdio: ['ignore', 'pipe', 'ignore'],
+              cwd,
+              timeout: 1000,
+            });
+            const resolvedHooks = String(hooksOut || '').split(/\r?\n/).map(s => s.trim()).find(Boolean);
+            if (resolvedHooks) {
+              hooksDir = path.isAbsolute(resolvedHooks)
+                ? resolvedHooks
+                : path.resolve(cwd, resolvedHooks);
+            }
+          }
+        } catch {}
       }
-      if (gitLines[1]) {
-        branch = gitLines[1];
-      }
-    }
-  } catch (err) {
-    // On an unborn HEAD (fresh `git init` with no commits), git exits 128 on
-    // HEAD after already printing `--git-path hooks` on line 1 of stdout.
-    const partial = typeof err?.stdout === 'string' ? err.stdout : '';
-    const firstLine = partial.split(/\r?\n/).map(s => s.trim()).find(Boolean);
-    if (firstLine && firstLine !== 'HEAD') {
-      hooksDir = path.isAbsolute(firstLine)
-        ? firstLine
-        : path.resolve(cwd, firstLine);
     }
   }
 
@@ -781,7 +1090,7 @@ async function getSessionState(transcriptPath, customCwd = null, options = {}) {
 
   // Count git hooks
   let hooksCount = 0;
-  if (fs.existsSync(hooksDir)) {
+  if (hooksDir && fs.existsSync(hooksDir)) {
     try {
       const files = fs.readdirSync(hooksDir);
       const activeHooks = files.filter(f => {
@@ -825,6 +1134,7 @@ async function getSessionState(transcriptPath, customCwd = null, options = {}) {
   const state = {
     steps,
     branch,
+    gitStatus,
     memoryFile,
     rulesCount,
     mcpCount,
@@ -935,6 +1245,11 @@ function parseAgyQuota(quotaObj) {
 module.exports = {
   getSessionState,
   getActiveAccountEmail,
+  getGitInfo,
+  parseGitStatusPorcelainV2,
+  resolveGitRepoFast,
+  readGitHeadBranchFast,
+  hasCustomHooksPath,
   parseAgyInput,
   parseAgyQuota,
   scanBrainTranscriptSteps,

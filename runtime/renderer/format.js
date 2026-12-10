@@ -263,6 +263,41 @@ function truncateText(str, maxLen, ellipsis = '…') {
   return text.slice(0, maxLen - suffix.length) + suffix;
 }
 
+/**
+ * Format compact Git working-tree status indicators (`+*? ↑2↓1`, ASCII `+*? ^2v1`).
+ * Returns `''` when disabled, missing, or clean with zero ahead/behind counts.
+ *
+ * @param {{ staged?: boolean, modified?: boolean, untracked?: boolean, ahead?: number, behind?: number }|null|undefined} gitStatus
+ * @param {{ showGitStatus?: boolean, unicode?: boolean, colors?: Object }} [options]
+ * @returns {string}
+ */
+function formatGitStatusSuffix(gitStatus, { showGitStatus = true, unicode = true, colors = {} } = {}) {
+  if (!showGitStatus || !gitStatus || typeof gitStatus !== 'object') return '';
+  const palette = colors && typeof colors === 'object' ? colors : {};
+  const green = palette.green ?? palette.primary ?? ANSI_COLORS.green;
+  const yellow = palette.yellow ?? palette.warning ?? ANSI_COLORS.yellow;
+  const cyan = palette.cyan ?? ANSI_COLORS.cyan;
+  const dim = palette.dim ?? '\x1b[2m';
+  const reset = palette.reset ?? '\x1b[0m';
+
+  let flags = '';
+  if (gitStatus.staged) flags += `${green}+${reset}`;
+  if (gitStatus.modified) flags += `${yellow}*${reset}`;
+  if (gitStatus.untracked) flags += `${dim}?${reset}`;
+
+  const ahead = Number(gitStatus.ahead);
+  const behind = Number(gitStatus.behind);
+  const ab = [];
+  if (Number.isFinite(ahead) && ahead > 0) {
+    ab.push(`${cyan}${unicode ? '↑' : '^'}${Math.floor(ahead)}${reset}`);
+  }
+  if (Number.isFinite(behind) && behind > 0) {
+    ab.push(`${yellow}${unicode ? '↓' : 'v'}${Math.floor(behind)}${reset}`);
+  }
+
+  return flags + (ab.length > 0 ? ` ${ab.join('')}` : '');
+}
+
 module.exports = {
   ANSI_COLORS,
   DEFAULT_THRESHOLDS,
@@ -275,6 +310,7 @@ module.exports = {
   stripGeminiPrefix,
   formatPlanLabel,
   truncateText,
+  formatGitStatusSuffix,
   normalizeModelMatchValue,
   modelNamesMatch,
   modelIncludesCacheInInput,

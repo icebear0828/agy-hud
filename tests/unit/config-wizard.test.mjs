@@ -163,6 +163,19 @@ describe('config-wizard / state & menu reducer', () => {
     assert.equal(imgItem.getValue(), 'Disabled');
     imgItem.toggle();
     assert.equal(ws.config.display.showImageQuota, true);
+
+    const gitIdx = items.findIndex(i => i.key === 'showGit');
+    const gitStatusIdx = items.findIndex(i => i.key === 'showGitStatus');
+    assert.equal(gitStatusIdx, gitIdx + 1, 'showGitStatus must appear immediately after showGit');
+    const gitStatusItem = items[gitStatusIdx];
+    assert.equal(gitStatusItem.label, 'Show Git Status');
+    assert.equal(gitStatusItem.getValue(), 'Enabled');
+    gitStatusItem.toggle();
+    assert.equal(ws.config.display.showGitStatus, false);
+    assert.equal(gitStatusItem.getValue(), 'Disabled');
+    gitStatusItem.toggle();
+    assert.equal(ws.config.display.showGitStatus, true);
+    assert.equal(gitStatusItem.getValue(), 'Enabled');
   });
 
   test('applyWizardKey guards missing key, navigates up/down/1-9, toggles, cancels on q/Esc, aborts on Ctrl+C', () => {
@@ -217,7 +230,16 @@ describe('config-wizard / state & menu reducer', () => {
     assert.match(screenAscii, /~ Budget \(Google\): 5h ~\$140\.00\/\$200\.00 \| week ~\$680\.00\/\$800\.00/);
     assert.match(screenAscii, /~ Est \(Gemini 3\.5 Flash\): 5h ~420k\/600k tok \| week ~3\.4M\/4M tok/);
     assert.match(screenAscii, /Image Quota:/);
+    assert.match(screenAscii, /Show Git Status: Enabled/);
+    assert.match(screenAscii, /\[B\] main\+\* \^1/);
     assert.doesNotMatch(screenAscii, /[─▸↑↓]/);
+
+    // Toggling showGitStatus off removes status indicators from live preview
+    ws.config.display.showGitStatus = false;
+    const screenNoGitStatus = renderWizardScreen(ws, items).replace(ANSI_RE, '');
+    assert.match(screenNoGitStatus, /Show Git Status: Disabled/);
+    assert.match(screenNoGitStatus, /\[B\] main \|/);
+    assert.doesNotMatch(screenNoGitStatus, /\[B\] main\+\*/);
 
     // Toggling showQuotaCapacity & showQuotaBudget off removes both lines from live preview
     ws.config.display.showQuotaCapacity = false;

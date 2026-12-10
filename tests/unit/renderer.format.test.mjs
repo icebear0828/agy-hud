@@ -3,6 +3,7 @@ import assert from 'node:assert';
 import { abbreviateDisplayName, compactModelName, formatQuotaPercent } from '../../runtime/renderer.js';
 import {
   formatDuration,
+  formatGitStatusSuffix,
   formatPlanLabel,
   stripGeminiPrefix,
   truncateText,
@@ -151,6 +152,49 @@ describe('renderer / format helpers', () => {
       assert.equal(truncateText('hello world', 0, '…'), '');
       assert.equal(truncateText('hello world', -2, '…'), '');
       assert.equal(truncateText('hello world', 5, ''), 'hello');
+    });
+  });
+
+  describe('formatGitStatusSuffix', () => {
+    const stripAnsi = (s) => String(s || '').replace(/\x1b\[[0-9;]*m/g, '');
+
+    test('returns empty string when disabled, missing, or clean with 0 ahead/behind', () => {
+      assert.equal(formatGitStatusSuffix(null), '');
+      assert.equal(formatGitStatusSuffix(undefined), '');
+      assert.equal(
+        formatGitStatusSuffix({ staged: false, modified: false, untracked: false, ahead: 0, behind: 0 }),
+        ''
+      );
+      assert.equal(
+        formatGitStatusSuffix(
+          { staged: true, modified: true, untracked: true, ahead: 2, behind: 1 },
+          { showGitStatus: false }
+        ),
+        ''
+      );
+    });
+
+    test('formats staged, modified, untracked, and ahead/behind in Unicode and ASCII with theme colors', () => {
+      const full = { staged: true, modified: true, untracked: true, ahead: 2, behind: 1 };
+      const uni = formatGitStatusSuffix(full, {
+        showGitStatus: true,
+        unicode: true,
+        colors: { green: '\x1b[36m', yellow: '\x1b[35m', cyan: '\x1b[36m', dim: '\x1b[2m', reset: '\x1b[0m' },
+      });
+      assert.equal(stripAnsi(uni), '+*? ↑2↓1');
+      assert.match(uni, /\x1b\[36m\+\x1b\[0m/);
+      assert.match(uni, /\x1b\[35m\*\x1b\[0m/);
+      assert.match(uni, /\x1b\[2m\?\x1b\[0m/);
+      assert.match(uni, /\x1b\[36m↑2\x1b\[0m/);
+      assert.match(uni, /\x1b\[35m↓1\x1b\[0m/);
+
+      const asc = formatGitStatusSuffix(full, { showGitStatus: true, unicode: false });
+      assert.equal(stripAnsi(asc), '+*? ^2v1');
+      assert.doesNotMatch(stripAnsi(asc), /[^\x00-\x7f]/);
+
+      assert.equal(stripAnsi(formatGitStatusSuffix({ ahead: 3, behind: 0 }, { unicode: true })), ' ↑3');
+      assert.equal(stripAnsi(formatGitStatusSuffix({ ahead: 0, behind: 4 }, { unicode: false })), ' v4');
+      assert.equal(stripAnsi(formatGitStatusSuffix({ staged: true, ahead: 0, behind: 0 })), '+');
     });
   });
 
