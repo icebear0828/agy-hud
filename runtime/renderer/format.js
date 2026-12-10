@@ -298,12 +298,341 @@ function formatGitStatusSuffix(gitStatus, { showGitStatus = true, unicode = true
   return flags + (ab.length > 0 ? ` ${ab.join('')}` : '');
 }
 
+const COMPACT_EFFORT_ABBREVS = {
+  xhigh: 'xh',
+  high: 'h',
+  medium: 'm',
+  low: 'l',
+  minimal: 'min',
+  thinking: 'th',
+};
+
+/**
+ * Merge partial Orchestrator `{ planner, executor }` configs in priority order
+ * (first non-empty string per role wins).
+ *
+ * @param {...(Object|null|undefined)} sources
+ * @returns {{ planner: string|null, executor: string|null }|null}
+ */
+function mergeOrchestratorConfig(...sources) {
+  let planner = null;
+  let executor = null;
+  for (const src of sources) {
+    if (!src || typeof src !== 'object' || Array.isArray(src)) continue;
+    if (!planner && typeof src.planner === 'string' && src.planner.trim()) {
+      planner = src.planner.trim();
+    }
+    if (!executor && typeof src.executor === 'string' && src.executor.trim()) {
+      executor = src.executor.trim();
+    }
+    if (planner && executor) break;
+  }
+  return (planner || executor) ? { planner, executor } : null;
+}
+
+/**
+ * Match Orchestrator router model display names or composite internal IDs
+ * (e.g. "Orchestrator (Neon)", "orchestrator", "gemini-pro-orchestrator-neon").
+ *
+ * @param {string|null|undefined} name
+ * @returns {boolean}
+ */
+function isOrchestratorModelName(name) {
+  return /(?:^|[^a-z0-9])orchestrator(?:$|[^a-z0-9])/i.test(String(name || '').trim());
+}
+
+/**
+ * Check whether an agyData.model object (or raw name string) represents an Orchestrator router model.
+ * Inspects both `model.display_name` and `model.id`, falling back to `fallbackName`.
+ *
+ * @param {Object|string|null|undefined} model
+ * @param {string} [fallbackName='']
+ * @returns {boolean}
+ */
+function isOrchestratorModel(model, fallbackName = '') {
+  if (typeof model === 'string') {
+    if (model.trim()) return isOrchestratorModelName(model);
+    return isOrchestratorModelName(fallbackName);
+  }
+  if (model && typeof model === 'object') {
+    const displayName = typeof model.display_name === 'string' ? model.display_name.trim() : '';
+    const modelId = typeof model.id === 'string' ? model.id.trim() : '';
+    if (isOrchestratorModelName(displayName) || isOrchestratorModelName(modelId)) {
+      return true;
+    }
+    if (!displayName && !modelId && fallbackName) {
+      return isOrchestratorModelName(fallbackName);
+    }
+    return false;
+  }
+  return isOrchestratorModelName(fallbackName);
+}
+
+function stripModelProviderPrefix(value) {
+  return sanitizeTerminalText(String(value || ''), 120)
+    .trim()
+    .replace(/^(?:vertex_ai|google|gemini|anthropic|openai)\//i, '')
+    .replace(/^(?:us|eu|global)\.(?:anthropic|google|openai)\./i, '')
+    .toLowerCase();
+}
+
+function normalizeModelKey(value) {
+  return stripModelProviderPrefix(value).replace(/[^a-z0-9]+/g, '');
+}
+
+function tokenizeModelName(value) {
+  return stripModelProviderPrefix(value)
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+}
+
+function isTokenPrefix(longer, shorter) {
+  if (shorter.length === 0 || longer.length < shorter.length) return false;
+  for (let i = 0; i < shorter.length; i++) {
+    if (longer[i] !== shorter[i]) return false;
+  }
+  return true;
+}
+
+/**
+ * Extract coarse model family, minor version (if present), and effort/reasoning tier
+ * from a display name or internal model ID.
+ *
+ * @param {string|null|undefined} name
+ * @returns {{ family: string, version: string, tier: string }}
+ */
+function extractModelFamilyAndTier(name) {
+  const s = sanitizeTerminalText(String(name || ''), 120).toLowerCase();
+  if (!s.trim()) return { family: '', version: '', tier: '' };
+
+  let family = '';
+  if (s.includes('argon')) family = 'argon';
+  else if (s.includes('carbon')) family = 'carbon';
+  else if (s.includes('neon')) family = 'neon';
+  else if (s.includes('hydrogen')) family = 'hydrogen';
+  else if (/flash[\s_-]*lite/.test(s)) family = 'flash-lite';
+  else if (s.includes('flash')) family = 'flash';
+  else if (/(?:^|[^a-z0-9])pro(?:$|[^a-z0-9])/.test(s)) family = 'pro';
+  else if (/(?:^|[^a-z0-9])ultra(?:$|[^a-z0-9])/.test(s)) family = 'ultra';
+  else if (/(?:^|[^a-z0-9])nano(?:$|[^a-z0-9])/.test(s)) family = 'nano';
+  else if (s.includes('sonnet')) family = 'sonnet';
+  else if (s.includes('opus')) family = 'opus';
+  else if (s.includes('haiku')) family = 'haiku';
+  else if (s.includes('gpt') && /(?:^|[^a-z0-9])mini(?:$|[^a-z0-9])/.test(s)) family = 'gpt-mini';
+  else if (s.includes('gpt') && /(?:^|[^a-z0-9])oss(?:$|[^a-z0-9])/.test(s)) family = 'gpt-oss';
+  else if (s.includes('gpt')) family = 'gpt';
+
+  const verMatch = /(?:^|[^a-z0-9])(\d+)\.(\d+)(?:$|[^a-z0-9])/.exec(s)
+    || /(?:^|[^a-z0-9])([1-9])-(\d)(?:$|[^a-z0-9])/.exec(s);
+  const version = verMatch ? `${verMatch[1]}.${verMatch[2]}` : '';
+
+  let tier = '';
+  if (/(?:^|[^a-z0-9])(?:xhigh|extra[\s_-]*high)(?:$|[^a-z0-9])|\(xh\)/i.test(s)) tier = 'xhigh';
+  else if (/(?:^|[^a-z0-9])thinking(?:$|[^a-z0-9])|\(th\)/i.test(s)) tier = 'thinking';
+  else if (/(?:^|[^a-z0-9])high(?:$|[^a-z0-9])|\(h\)/i.test(s)) tier = 'high';
+  else if (/(?:^|[^a-z0-9])(?:medium|tiered)(?:$|[^a-z0-9])|\(m\)/i.test(s)) tier = 'medium';
+  else if (/(?:^|[^a-z0-9])extra[\s_-]*low(?:$|[^a-z0-9])/i.test(s)) tier = 'extra-low';
+  else if (/(?:^|[^a-z0-9])minimal(?:$|[^a-z0-9])|\(min\)/i.test(s)) tier = 'minimal';
+  else if (/(?:^|[^a-z0-9])low(?:$|[^a-z0-9])|\(l\)/i.test(s)) tier = 'low';
+
+  return { family, version, tier };
+}
+
+function pickUnambiguousRole(matchesPlanner, matchesExecutor) {
+  if (matchesPlanner && matchesExecutor) return { resolved: true, role: null, tied: true };
+  if (matchesPlanner) return { resolved: true, role: 'planner', tied: false };
+  if (matchesExecutor) return { resolved: true, role: 'executor', tied: false };
+  return { resolved: false, role: null, tied: false };
+}
+
+/**
+ * Determine whether `lastModel` corresponds unambiguously to the Orchestrator `planner`
+ * or `executor` role. Uses multi-pass matching (exact normalized key -> exact normalized
+ * display name -> token-boundary prefix with specificity & family/version/tier guards ->
+ * family+tier -> compatible family) and returns `null` whenever roles are identical,
+ * ambiguous, or have conflicting families/versions/tiers.
+ *
+ * @param {string} plannerRaw
+ * @param {string} executorRaw
+ * @param {string|null|undefined} lastModel
+ * @returns {'planner'|'executor'|null}
+ */
+function resolveOrchestratorActiveRole(plannerRaw, executorRaw, lastModel) {
+  const plannerClean = sanitizeTerminalText(String(plannerRaw || ''), 120).trim();
+  const executorClean = sanitizeTerminalText(String(executorRaw || ''), 120).trim();
+  const activeClean = sanitizeTerminalText(String(lastModel || ''), 120).trim();
+
+  const plannerKey = normalizeModelKey(plannerClean);
+  const executorKey = normalizeModelKey(executorClean);
+  const activeKey = normalizeModelKey(activeClean);
+  if (!activeKey || !plannerKey || !executorKey || plannerKey === executorKey) {
+    return null;
+  }
+
+  // Pass 1: exact normalized key equality
+  const exact = pickUnambiguousRole(activeKey === plannerKey, activeKey === executorKey);
+  if (exact.resolved) return exact.role;
+
+  const activeMeta = extractModelFamilyAndTier(activeClean);
+  const plannerMeta = extractModelFamilyAndTier(plannerClean);
+  const executorMeta = extractModelFamilyAndTier(executorClean);
+  const sameRoleVariant = Boolean(
+    plannerMeta.family &&
+    plannerMeta.family === executorMeta.family &&
+    (!plannerMeta.version || !executorMeta.version || plannerMeta.version === executorMeta.version)
+  );
+
+  const isRoleCompatible = (roleMeta) => {
+    if (activeMeta.family && roleMeta.family && activeMeta.family !== roleMeta.family) {
+      return false;
+    }
+    if (activeMeta.version && roleMeta.version && activeMeta.version !== roleMeta.version) {
+      return false;
+    }
+    if (activeMeta.tier) {
+      if (roleMeta.tier && roleMeta.tier !== activeMeta.tier) return false;
+      if (!roleMeta.tier && sameRoleVariant) return false;
+    }
+    return true;
+  };
+
+  // Pass 2: exact normalized display-name equality (guarded by family/version/tier
+  // compatibility so abbreviations like (Medium)/(Minimal)->(M) or stripped GPT-OSS tiers never collide)
+  const activeDisplay = normalizeModelMatchValue(activeClean);
+  const plannerDisplay = normalizeModelMatchValue(plannerClean);
+  const executorDisplay = normalizeModelMatchValue(executorClean);
+  if (activeDisplay) {
+    const displayMatch = pickUnambiguousRole(
+      Boolean(plannerDisplay) && activeDisplay === plannerDisplay && isRoleCompatible(plannerMeta),
+      Boolean(executorDisplay) && activeDisplay === executorDisplay && isRoleCompatible(executorMeta)
+    );
+    if (displayMatch.resolved) return displayMatch.role;
+  }
+
+  // Pass 3: token-boundary prefix match (respecting family/version/tier compatibility and
+  // preferring the longer/more-specific matched prefix, e.g. GPT-5 Mini over GPT-5)
+  const activeTokens = tokenizeModelName(activeClean);
+  const plannerTokens = tokenizeModelName(plannerClean);
+  const executorTokens = tokenizeModelName(executorClean);
+
+  const prefixScore = (roleTokens, roleMeta) => {
+    if (!isRoleCompatible(roleMeta)) return 0;
+    if (isTokenPrefix(activeTokens, roleTokens)) return roleTokens.length;
+    if (isTokenPrefix(roleTokens, activeTokens)) return activeTokens.length;
+    return 0;
+  };
+
+  const plannerScore = prefixScore(plannerTokens, plannerMeta);
+  const executorScore = prefixScore(executorTokens, executorMeta);
+  if (plannerScore > 0 || executorScore > 0) {
+    if (plannerScore > executorScore) return 'planner';
+    if (executorScore > plannerScore) return 'executor';
+    if (activeMeta.family && activeMeta.tier) {
+      const familyTier = pickUnambiguousRole(
+        plannerMeta.family === activeMeta.family && plannerMeta.tier === activeMeta.tier && isRoleCompatible(plannerMeta),
+        executorMeta.family === activeMeta.family && executorMeta.tier === activeMeta.tier && isRoleCompatible(executorMeta)
+      );
+      if (familyTier.resolved) return familyTier.role;
+    }
+    return null;
+  }
+
+  // Pass 4: family + tier match for non-prefix internal model IDs (guarded by version compatibility)
+  if (!activeMeta.family) return null;
+  if (activeMeta.tier) {
+    const familyTier = pickUnambiguousRole(
+      plannerMeta.family === activeMeta.family && plannerMeta.tier === activeMeta.tier && isRoleCompatible(plannerMeta),
+      executorMeta.family === activeMeta.family && executorMeta.tier === activeMeta.tier && isRoleCompatible(executorMeta)
+    );
+    if (familyTier.resolved) return familyTier.role;
+  }
+
+  // Pass 5: unambiguous family-only match (e.g. gemini-pro-agent <-> Gemini 3.1 Pro (High)),
+  // rejecting roles whose family, version, or explicit tier contradicts lastModel.
+  const familyOnly = pickUnambiguousRole(
+    plannerMeta.family === activeMeta.family && isRoleCompatible(plannerMeta),
+    executorMeta.family === activeMeta.family && isRoleCompatible(executorMeta)
+  );
+  if (familyOnly.resolved) return familyOnly.role;
+
+  return null;
+}
+
+function shortenOrchestratorModelBase(base) {
+  const trimmed = String(base || '').trim();
+  if (/^Gemini\b/i.test(trimmed)) return stripGeminiPrefix(trimmed);
+  const claudeMatch = /^Claude\s+(.+)$/i.exec(trimmed);
+  if (claudeMatch) return claudeMatch[1].trim();
+  return trimmed;
+}
+
+function formatOrchestratorPart(rawName, { unicode = true, compactEffort = false } = {}) {
+  const trimmed = sanitizeTerminalText(String(rawName || '').trim(), 60).trim();
+  if (!trimmed) return '';
+  const match = /^(.+?)\s*\(([^)]+)\)$/.exec(trimmed);
+  if (!match) {
+    return sanitizeTerminalText(shortenOrchestratorModelBase(trimmed), 24).trim();
+  }
+  const shortBase = sanitizeTerminalText(shortenOrchestratorModelBase(match[1]), 24).trim();
+  if (!shortBase) return '';
+  const effort = match[2].trim().toLowerCase();
+  if (!effort) return shortBase;
+  if (compactEffort) {
+    const shortEff = COMPACT_EFFORT_ABBREVS[effort] || effort;
+    return `${shortBase}(${shortEff})`;
+  }
+  return `${shortBase} ${unicode ? '◑ ' : ''}${effort}`;
+}
+
+/**
+ * Format an Orchestrator dual-model badge (`[Planner → Executor]`) with active-role
+ * highlighting based on the last resolved model observed in `transcript.jsonl`.
+ *
+ * @param {{ orchestrator?: { planner?: string|null, executor?: string|null }|null, lastModel?: string|null, unicode?: boolean, compactEffort?: boolean, color?: string, dim?: string, reset?: string, prefix?: string }} params
+ * @returns {string|null}
+ */
+function formatOrchestratorBadge({
+  orchestrator,
+  lastModel = null,
+  unicode = true,
+  compactEffort = false,
+  color = ANSI_COLORS.green,
+  dim = '\x1b[2m',
+  reset = '\x1b[0m',
+  prefix = '',
+} = {}) {
+  if (!orchestrator || typeof orchestrator !== 'object') return null;
+  const plannerRaw = typeof orchestrator.planner === 'string' ? orchestrator.planner.trim() : '';
+  const executorRaw = typeof orchestrator.executor === 'string' ? orchestrator.executor.trim() : '';
+  if (!plannerRaw && !executorRaw) return null;
+
+  const plannerText = formatOrchestratorPart(plannerRaw, { unicode, compactEffort });
+  const executorText = formatOrchestratorPart(executorRaw, { unicode, compactEffort });
+  if (!plannerText && !executorText) return null;
+
+  const safePrefix = prefix ? sanitizeTerminalText(prefix, 8) : '';
+  if (plannerText && !executorText) return `${color}${safePrefix}[${plannerText}]${reset}`;
+  if (!plannerText && executorText) return `${color}${safePrefix}[${executorText}]${reset}`;
+
+  const activeRole = resolveOrchestratorActiveRole(plannerRaw, executorRaw, lastModel);
+  const arrow = unicode ? (compactEffort ? '→' : ' → ') : (compactEffort ? '->' : ' -> ');
+
+  if (activeRole === 'planner') {
+    return `${color}${safePrefix}[${plannerText}${reset}${dim}${arrow}${reset}${color}${dim}${executorText}${reset}${color}]${reset}`;
+  }
+  if (activeRole === 'executor') {
+    return `${color}${safePrefix}[${reset}${color}${dim}${plannerText}${reset}${dim}${arrow}${reset}${color}${executorText}]${reset}`;
+  }
+  return `${color}${safePrefix}[${plannerText}${reset}${dim}${arrow}${reset}${color}${executorText}]${reset}`;
+}
+
 module.exports = {
   ANSI_COLORS,
   DEFAULT_THRESHOLDS,
   DEFAULT_COLUMN_WIDTH,
   QUOTA_CHROME_WIDTH,
   TIER_ABBREVS,
+  COMPACT_EFFORT_ABBREVS,
   abbreviateDisplayName,
   simplifyModelName,
   compactModelName,
@@ -311,6 +640,15 @@ module.exports = {
   formatPlanLabel,
   truncateText,
   formatGitStatusSuffix,
+  isOrchestratorModelName,
+  isOrchestratorModel,
+  mergeOrchestratorConfig,
+  normalizeModelKey,
+  extractModelFamilyAndTier,
+  resolveOrchestratorActiveRole,
+  shortenOrchestratorModelBase,
+  formatOrchestratorPart,
+  formatOrchestratorBadge,
   normalizeModelMatchValue,
   modelNamesMatch,
   modelIncludesCacheInInput,
