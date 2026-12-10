@@ -16,6 +16,9 @@ const {
   formatQuotaPercent,
   formatTurnCacheBadge,
   formatGitStatusSuffix,
+  isOrchestratorModel,
+  mergeOrchestratorConfig,
+  formatOrchestratorBadge,
 } = require('./format.js');
 const { resolveSafeExecutable } = require('../paths.js');
 const { isValidResetTime } = require('../quota/models.js');
@@ -198,6 +201,7 @@ function renderAdaptiveHUD(ctx) {
   const showCurrentDir = flags.showCurrentDir !== false;
   const showUsername = flags.showUsername === true;
   const showTurnCacheHitRate = flags.showTurnCacheHitRate === true;
+  const showOrchestratorModels = flags.showOrchestratorModels !== false;
   const showImageQuota = flags.showImageQuota === true;
   const showQuotaCapacity = flags.showQuotaCapacity !== false;
   const showQuotaBudget = flags.showQuotaBudget !== false;
@@ -216,6 +220,7 @@ function renderAdaptiveHUD(ctx) {
     plan = 'Free',
     rawModelName = 'Unknown Model',
     modelName = 'Unknown Model',
+    orchestratorInfo: precomputedOrchestratorInfo,
     currentDir = '',
     username = '',
     costTotals = null,
@@ -260,9 +265,30 @@ function renderAdaptiveHUD(ctx) {
   const customModelIcon = config?.icons?.model !== undefined
     ? sanitizeTerminalText(config.icons.model, 8)
     : '';
-  const mMatch = /^(.+?)\s*\(([^)]+)\)$/.exec(String(rawModelName || '').trim());
+  const orchestratorInfo = !showOrchestratorModels
+    ? null
+    : (precomputedOrchestratorInfo !== undefined
+      ? precomputedOrchestratorInfo
+      : (isOrchestratorModel(agyData?.model, rawModelName)
+        ? mergeOrchestratorConfig(agyData?.orchestrator, state?.orchestrator)
+        : null));
+  const orchBadge = orchestratorInfo
+    ? formatOrchestratorBadge({
+        orchestrator: orchestratorInfo,
+        lastModel: state?.lastModel || null,
+        unicode,
+        compactEffort: false,
+        color: cyan,
+        dim,
+        reset,
+        prefix: customModelIcon,
+      })
+    : null;
+  const mMatch = !orchBadge ? /^(.+?)\s*\(([^)]+)\)$/.exec(String(rawModelName || '').trim()) : null;
   let modelBadge;
-  if (mMatch) {
+  if (orchBadge) {
+    modelBadge = orchBadge;
+  } else if (mMatch) {
     const baseName = sanitizeTerminalText(stripGeminiPrefix(mMatch[1].trim()), 50);
     const tierPart = sanitizeTerminalText(mMatch[2].trim().toLowerCase(), 20);
     modelBadge = tierPart

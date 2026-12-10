@@ -63,6 +63,7 @@ test('DEFAULT_CONFIG uses theme object and includes adaptive/capacity/budget dis
   assert.equal(DEFAULT_CONFIG.display.showGitStatus, true);
   assert.equal(DEFAULT_CONFIG.display.showQuotaCapacity, true);
   assert.equal(DEFAULT_CONFIG.display.showQuotaBudget, true);
+  assert.equal(DEFAULT_CONFIG.display.showOrchestratorModels, true);
   assert.equal(DEFAULT_CONFIG.display.showModeBadges, true);
   assert.equal(DEFAULT_CONFIG.display.showRuntimeBadges, true);
   assert.equal(DEFAULT_CONFIG.display.compactPlanName, true);
@@ -83,6 +84,7 @@ test('bundled plugin config omits display.unicode and display.maxWidth and enabl
     assert.equal(rawBundled.display.showGitStatus, true);
     assert.equal(rawBundled.display.showQuotaCapacity, true);
     assert.equal(rawBundled.display.showQuotaBudget, true);
+    assert.equal(rawBundled.display.showOrchestratorModels, true);
     assert.equal(rawBundled.display.showModeBadges, true);
     assert.equal(rawBundled.display.showRuntimeBadges, true);
     assert.equal(rawBundled.display.compactPlanName, true);
@@ -94,6 +96,7 @@ test('bundled plugin config omits display.unicode and display.maxWidth and enabl
     assert.equal(config.display.showGitStatus, true);
     assert.equal(config.display.showQuotaCapacity, true);
     assert.equal(config.display.showQuotaBudget, true);
+    assert.equal(config.display.showOrchestratorModels, true);
     assert.equal(config.display.showModeBadges, true);
     assert.equal(config.display.showRuntimeBadges, true);
     assert.equal(config.display.compactPlanName, true);

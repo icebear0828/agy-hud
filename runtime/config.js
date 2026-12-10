@@ -27,6 +27,7 @@ const DEFAULT_CONFIG = {
     showWeeklyCost: false,
     showQuotaBudget: true,
     showQuotaCapacity: true,
+    showOrchestratorModels: true,
     showModeBadges: true,
     showRuntimeBadges: true,
     compactPlanName: true,
