@@ -278,26 +278,195 @@ function extractStepTokenUsage(entry, fallbackModel) {
   };
 }
 
+const TRANSCRIPT_PARSE_CACHE_MAX = 500;
+const _transcriptParseCache = new Map();
+
+function getCachedTranscriptParse(cacheKey) {
+  return _transcriptParseCache.get(cacheKey) || null;
+}
+
+function setCachedTranscriptParse(cacheKey, value) {
+  if (_transcriptParseCache.size >= TRANSCRIPT_PARSE_CACHE_MAX) {
+    const oldestKey = _transcriptParseCache.keys().next().value;
+    if (oldestKey !== undefined) _transcriptParseCache.delete(oldestKey);
+  }
+  _transcriptParseCache.set(cacheKey, value);
+}
+
+function extractChildIdsFromEntry(entry) {
+  if (!entry || typeof entry !== 'object') return [];
+  if (entry.type !== 'GENERIC' && entry.type !== 'INVOKE_SUBAGENT') return [];
+  if (typeof entry.content !== 'string' || !entry.content) return [];
+  const content = entry.content;
+  if (content.includes('Command exited with code')) return [];
+
+  const isSubagentSpawn = content.includes('Created the following subagent');
+  const isSwarmAdd = /"status"\s*:\s*"added"/.test(content);
+  if (!isSubagentSpawn && !isSwarmAdd) return [];
+
+  const ids = [];
+  const re = /"conversation_?[iI]d"\s*:\s*"([0-9a-fA-F-]{8,})"/g;
+  let m;
+  while ((m = re.exec(content)) !== null) {
+    if (m[1]) ids.push(m[1]);
+  }
+  return ids;
+}
+
+function resolveBrainContext(transcriptPath) {
+  if (typeof transcriptPath !== 'string' || !transcriptPath) return null;
+  const logsDir = path.dirname(transcriptPath);
+  if (path.basename(logsDir) !== 'logs') return null;
+  const sysDir = path.dirname(logsDir);
+  if (path.basename(sysDir) !== '.system_generated') return null;
+  const convDir = path.dirname(sysDir);
+  const convId = path.basename(convDir);
+  const brainDir = path.dirname(convDir);
+  if (!convId || path.basename(brainDir) !== 'brain') return null;
+  return { brainDir, convId };
+}
+
+function addStepToAccum(accum, stepUsage) {
+  accum.stepsWithUsage += 1;
+  accum.uncachedIn += stepUsage.uncachedIn;
+  accum.cacheRead += stepUsage.cacheRead;
+  accum.cacheWrite += stepUsage.cacheWrite;
+  accum.out += stepUsage.out;
+  accum.costUsd += stepUsage.costUsd;
+  accum.steps.push(stepUsage);
+  if (stepUsage.bucket) {
+    if (!accum.byBucket[stepUsage.bucket]) {
+      accum.byBucket[stepUsage.bucket] = {
+        uncachedIn: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        out: 0,
+        costUsd: 0,
+      };
+    }
+    const b = accum.byBucket[stepUsage.bucket];
+    b.uncachedIn += stepUsage.uncachedIn;
+    b.cacheRead += stepUsage.cacheRead;
+    b.cacheWrite += stepUsage.cacheWrite;
+    b.out += stepUsage.out;
+    b.costUsd += stepUsage.costUsd;
+  }
+}
+
+function cloneOwnTotals(accum) {
+  const byBucket = {};
+  for (const [k, v] of Object.entries(accum.byBucket)) {
+    byBucket[k] = { ...v };
+  }
+  return {
+    stepsWithUsage: accum.stepsWithUsage,
+    uncachedIn: accum.uncachedIn,
+    cacheRead: accum.cacheRead,
+    cacheWrite: accum.cacheWrite,
+    out: accum.out,
+    costUsd: accum.costUsd,
+    byBucket,
+    steps: accum.steps.slice(),
+  };
+}
+
+function parseTranscriptUsageFile(transcriptFile, stat = null) {
+  let fileStat = stat;
+  if (!fileStat) {
+    try {
+      fileStat = fs.statSync(transcriptFile);
+    } catch {
+      return null;
+    }
+  }
+
+  const cacheKey = `${transcriptFile}|${fileStat.mtimeMs}|${fileStat.size}`;
+  const cached = getCachedTranscriptParse(cacheKey);
+  if (cached) return cached;
+
+  let raw;
+  try {
+    raw = fs.readFileSync(transcriptFile, 'utf8');
+  } catch {
+    return null;
+  }
+
+  let lastModel = '';
+  let firstTs = null;
+  let lastTs = fileStat.mtimeMs;
+  let totalCostUsd = 0;
+  const steps = [];
+  const childIdSet = new Set();
+
+  for (const line of raw.split('\n')) {
+    if (!line.trim()) continue;
+    const mayHaveTokens = line.includes('tokens');
+    const mayHaveSpawn = line.includes('Created the following subagent') || line.includes('"added"');
+    if (!mayHaveTokens && !mayHaveSpawn && !line.includes('"model"')) continue;
+    try {
+      const parsed = JSON.parse(line);
+      if (typeof parsed.model === 'string' && parsed.model.trim()) {
+        lastModel = parsed.model.trim();
+      }
+      if (mayHaveSpawn) {
+        for (const cid of extractChildIdsFromEntry(parsed)) {
+          childIdSet.add(cid);
+        }
+      }
+      if (mayHaveTokens) {
+        const step = extractStepTokenUsage(parsed, lastModel);
+        if (step) {
+          totalCostUsd += step.costUsd;
+          if (step.ts !== null) {
+            if (firstTs === null || step.ts < firstTs) firstTs = step.ts;
+            if (step.ts > lastTs) lastTs = step.ts;
+          }
+          steps.push(step);
+        }
+      }
+    } catch {}
+  }
+
+  const result = {
+    mtimeMs: fileStat.mtimeMs,
+    size: fileStat.size,
+    firstTs: firstTs ?? fileStat.mtimeMs,
+    lastTs,
+    totalCostUsd,
+    steps,
+    childIds: Array.from(childIdSet),
+  };
+  setCachedTranscriptParse(cacheKey, result);
+  return result;
+}
+
 /**
- * Scan `<rootDir>/brain/<convId>/.system_generated/logs/transcript.jsonl` files
- * modified at or after `minMtimeMs` for one-time ledger migration / cold-start backfill.
+ * Incrementally scan `<rootDir>/brain/<convId>/.system_generated/logs/transcript.jsonl`,
+ * re-reading only files modified at or after `minMtimeMs` whose `(mtimeMs, size)`
+ * changed relative to `existingWatermarks`.
  *
  * @param {string} rootDir
  * @param {number} [minMtimeMs=0]
- * @returns {Array<{ convId: string, lastTs: number, totalCostUsd: number, steps: Array<Object> }>}
+ * @param {Object<string, { mtimeMs?: number, size?: number }>|null} [existingWatermarks=null]
+ * @returns {{ hasBrainDir: boolean, presentConvIds: Set<string>, changed: Array<{ convId: string, mtimeMs: number, size: number, firstTs: number, lastTs: number, totalCostUsd: number, steps: Array<Object> }> }}
  */
-function scanBrainTranscriptSteps(rootDir, minMtimeMs = 0) {
-  if (!rootDir || typeof rootDir !== 'string') return [];
+function scanBrainTranscriptsIncremental(rootDir, minMtimeMs = 0, existingWatermarks = null) {
+  const presentConvIds = new Set();
+  const changed = [];
+  if (!rootDir || typeof rootDir !== 'string') {
+    return { hasBrainDir: false, presentConvIds, changed };
+  }
   const brainDir = path.join(rootDir, 'brain');
   let entries;
   try {
-    if (!fs.existsSync(brainDir)) return [];
+    if (!fs.existsSync(brainDir)) {
+      return { hasBrainDir: false, presentConvIds, changed };
+    }
     entries = fs.readdirSync(brainDir);
   } catch {
-    return [];
+    return { hasBrainDir: false, presentConvIds, changed };
   }
 
-  const results = [];
   for (const convId of entries) {
     const transcriptFile = path.join(brainDir, convId, '.system_generated', 'logs', 'transcript.jsonl');
     let stat;
@@ -306,45 +475,43 @@ function scanBrainTranscriptSteps(rootDir, minMtimeMs = 0) {
     } catch {
       continue;
     }
+    presentConvIds.add(convId);
     if (minMtimeMs > 0 && stat.mtimeMs < minMtimeMs) continue;
 
-    let raw;
-    try {
-      raw = fs.readFileSync(transcriptFile, 'utf8');
-    } catch {
+    const prev = existingWatermarks && typeof existingWatermarks === 'object'
+      ? existingWatermarks[convId]
+      : null;
+    if (prev && prev.mtimeMs === stat.mtimeMs && prev.size === stat.size) {
       continue;
     }
 
-    let lastModel = '';
-    let lastTs = stat.mtimeMs;
-    let totalCostUsd = 0;
-    const steps = [];
+    const parsed = parseTranscriptUsageFile(transcriptFile, stat);
+    if (!parsed || parsed.steps.length === 0) continue;
 
-    for (const line of raw.split('\n')) {
-      if (!line.trim() || !line.includes('tokens')) continue;
-      try {
-        const parsed = JSON.parse(line);
-        if (typeof parsed.model === 'string' && parsed.model.trim()) {
-          lastModel = parsed.model.trim();
-        }
-        const step = extractStepTokenUsage(parsed, lastModel);
-        if (!step) continue;
-        totalCostUsd += step.costUsd;
-        if (step.ts !== null && step.ts > lastTs) lastTs = step.ts;
-        steps.push(step);
-      } catch {}
-    }
-
-    if (steps.length > 0) {
-      results.push({
-        convId,
-        lastTs,
-        totalCostUsd,
-        steps,
-      });
-    }
+    changed.push({
+      convId,
+      mtimeMs: parsed.mtimeMs,
+      size: parsed.size,
+      firstTs: parsed.firstTs,
+      lastTs: parsed.lastTs,
+      totalCostUsd: parsed.totalCostUsd,
+      steps: parsed.steps,
+    });
   }
-  return results;
+
+  return { hasBrainDir: true, presentConvIds, changed };
+}
+
+/**
+ * Scan `<rootDir>/brain/<convId>/.system_generated/logs/transcript.jsonl` files
+ * modified at or after `minMtimeMs` for one-time ledger migration / cold-start backfill.
+ *
+ * @param {string} rootDir
+ * @param {number} [minMtimeMs=0]
+ * @returns {Array<{ convId: string, mtimeMs: number, size: number, firstTs: number, lastTs: number, totalCostUsd: number, steps: Array<Object> }>}
+ */
+function scanBrainTranscriptSteps(rootDir, minMtimeMs = 0) {
+  return scanBrainTranscriptsIncremental(rootDir, minMtimeMs, null).changed;
 }
 
 async function getSessionState(transcriptPath, customCwd = null, options = {}) {
@@ -374,6 +541,7 @@ async function getSessionState(transcriptPath, customCwd = null, options = {}) {
         byBucket: {},
         steps: [],
       };
+      const directChildIds = new Set();
       for (const line of fileContent.split('\n')) {
         if (!line.trim()) continue;
         try {
@@ -394,38 +562,19 @@ async function getSessionState(transcriptPath, customCwd = null, options = {}) {
             }
             lastStepTimeMs = entryTimeMs;
           }
+          const spawned = extractChildIdsFromEntry(entry);
+          for (const cid of spawned) {
+            directChildIds.add(cid);
+          }
           const stepUsage = extractStepTokenUsage(entry, lastSeenModel);
           if (stepUsage) {
-            accum.stepsWithUsage += 1;
-            accum.uncachedIn += stepUsage.uncachedIn;
-            accum.cacheRead += stepUsage.cacheRead;
-            accum.cacheWrite += stepUsage.cacheWrite;
-            accum.out += stepUsage.out;
-            accum.costUsd += stepUsage.costUsd;
+            addStepToAccum(accum, stepUsage);
             accum.lastTurn = {
               input_tokens: stepUsage.uncachedIn,
               cache_read_input_tokens: stepUsage.cacheRead,
               cache_creation_input_tokens: stepUsage.cacheWrite,
               output_tokens: stepUsage.out,
             };
-            accum.steps.push(stepUsage);
-            if (stepUsage.bucket) {
-              if (!accum.byBucket[stepUsage.bucket]) {
-                accum.byBucket[stepUsage.bucket] = {
-                  uncachedIn: 0,
-                  cacheRead: 0,
-                  cacheWrite: 0,
-                  out: 0,
-                  costUsd: 0,
-                };
-              }
-              const b = accum.byBucket[stepUsage.bucket];
-              b.uncachedIn += stepUsage.uncachedIn;
-              b.cacheRead += stepUsage.cacheRead;
-              b.cacheWrite += stepUsage.cacheWrite;
-              b.out += stepUsage.out;
-              b.costUsd += stepUsage.costUsd;
-            }
             if (stepUsage.cacheRead > maxHistoricalCache) {
               maxHistoricalCache = stepUsage.cacheRead;
             }
@@ -493,6 +642,45 @@ async function getSessionState(transcriptPath, customCwd = null, options = {}) {
           }
         } catch {
           // Skip invalid JSON lines
+        }
+      }
+      if (directChildIds.size > 0) {
+        const brainCtx = resolveBrainContext(transcriptPath);
+        if (brainCtx) {
+          const ownSnapshot = cloneOwnTotals(accum);
+          const visited = new Set([brainCtx.convId]);
+          const queue = [];
+          for (const cid of directChildIds) {
+            if (!visited.has(cid)) {
+              visited.add(cid);
+              queue.push({ id: cid, depth: 1 });
+            }
+          }
+          const discoveredChildren = [];
+          const MAX_SUBAGENT_DEPTH = 5;
+          while (queue.length > 0) {
+            const { id, depth } = queue.shift();
+            const childFile = path.join(brainCtx.brainDir, id, '.system_generated', 'logs', 'transcript.jsonl');
+            const parsedChild = parseTranscriptUsageFile(childFile);
+            if (!parsedChild) continue;
+            discoveredChildren.push(id);
+            for (const st of parsedChild.steps) {
+              addStepToAccum(accum, st);
+            }
+            if (depth < MAX_SUBAGENT_DEPTH && Array.isArray(parsedChild.childIds)) {
+              for (const grandChildId of parsedChild.childIds) {
+                if (!visited.has(grandChildId)) {
+                  visited.add(grandChildId);
+                  queue.push({ id: grandChildId, depth: depth + 1 });
+                }
+              }
+            }
+          }
+          if (discoveredChildren.length > 0) {
+            accum.own = ownSnapshot;
+            accum.childIds = discoveredChildren;
+            accum.subagentCount = discoveredChildren.length;
+          }
         }
       }
       if (accum.stepsWithUsage > 0) {
@@ -750,4 +938,6 @@ module.exports = {
   parseAgyInput,
   parseAgyQuota,
   scanBrainTranscriptSteps,
+  scanBrainTranscriptsIncremental,
+  extractChildIdsFromEntry,
 };

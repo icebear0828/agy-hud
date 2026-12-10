@@ -353,6 +353,41 @@ describe('quota / cache', () => {
       assert.equal(merged.claude.fiveHour.resetTime, future5h, 'must not wipe valid resetTime with undefined');
     });
 
+    test('mergeProviderQuota ignores stale higher remainingFraction from another terminal within same resetTime cycle', () => {
+      const now = Date.parse('2026-12-10T03:56:00Z');
+      const same5hReset = '2026-12-10T06:07:33Z';
+      const sameWeekReset = '2026-12-12T21:52:26Z';
+      const next5hReset = '2026-12-10T11:07:33Z';
+
+      const prev = {
+        google: {
+          fiveHour: { remainingFraction: 0.86069906, resetTime: same5hReset },
+          weekly: { remainingFraction: 0.47147083, resetTime: sameWeekReset },
+        },
+      };
+      // Stale idle terminal sends higher remainingFraction with identical resetTime
+      const staleIncoming = {
+        google: {
+          fiveHour: { remainingFraction: 0.90524, resetTime: same5hReset },
+          weekly: { remainingFraction: 0.4727418, resetTime: sameWeekReset },
+        },
+      };
+
+      const mergedStale = mergeProviderQuota(prev, staleIncoming, now);
+      assert.equal(mergedStale.google.fiveHour.remainingFraction, 0.86069906, 'must not regress 5h remaining upward within same resetTime');
+      assert.equal(mergedStale.google.weekly.remainingFraction, 0.47147083, 'must not regress weekly remaining upward within same resetTime');
+
+      // Real rollover with a later resetTime MUST be accepted even though remainingFraction jumped to 1.0
+      const rolloverIncoming = {
+        google: {
+          fiveHour: { remainingFraction: 1.0, resetTime: next5hReset },
+        },
+      };
+      const mergedRollover = mergeProviderQuota(prev, rolloverIncoming, now);
+      assert.equal(mergedRollover.google.fiveHour.remainingFraction, 1.0);
+      assert.equal(mergedRollover.google.fiveHour.resetTime, next5hReset);
+    });
+
     test('writeCache creates missing parent dir, ignores past resetTime, and considers providerQuota resetTime', () => {
       const previousCache = fs.existsSync(CACHE_PATH) ? fs.readFileSync(CACHE_PATH, 'utf8') : null;
       const cacheDir = path.dirname(CACHE_PATH);

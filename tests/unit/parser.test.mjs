@@ -766,3 +766,155 @@ test('getSessionState handles large transcripts and detects structured RESOURCE_
   }
 });
 
+test('getSessionState recursively aggregates swarm, invoke_subagent, and depth-2 child transcripts without polluting lastTurn or matching shell output', async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hud-parser-subagents-'));
+  try {
+    const { getModelPricing } = await import('../../runtime/cost.js');
+    const neonRate = getModelPricing('gemini-4-neon-xhigh');
+
+    const brainDir = path.join(tempDir, 'brain');
+    const writeTranscript = (convId, entries) => {
+      const dir = path.join(brainDir, convId, '.system_generated', 'logs');
+      fs.mkdirSync(dir, { recursive: true });
+      const file = path.join(dir, 'transcript.jsonl');
+      fs.writeFileSync(file, entries.map(e => JSON.stringify(e)).join('\n') + '\n');
+      return file;
+    };
+
+    const parentId = '11111111-1111-1111-1111-111111111111';
+    const swarmChildId = '22222222-2222-2222-2222-222222222222';
+    const subagentChildId = '33333333-3333-3333-3333-333333333333';
+    const depth2ChildId = '44444444-4444-4444-4444-444444444444';
+    const decoyShellId = '55555555-5555-5555-5555-555555555555';
+
+    const parentPath = writeTranscript(parentId, [
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        status: 'DONE',
+        created_at: '2026-12-10T03:00:00Z',
+        model: 'gemini-4-neon-xhigh',
+        input_tokens: 10_000,
+        cache_read_tokens: 50_000,
+        output_tokens: 1_000,
+      },
+      {
+        step_index: 2,
+        type: 'GENERIC',
+        source: 'MODEL',
+        status: 'DONE',
+        created_at: '2026-12-10T03:00:05Z',
+        content: `Created At: 2026-12-09T19:00:05-08:00\n{"status":"added","name":"live-core","model":"gemini-4-neon-xhigh","conversation_id":"${swarmChildId}"}`,
+      },
+      {
+        step_index: 3,
+        type: 'GENERIC',
+        source: 'MODEL',
+        status: 'DONE',
+        created_at: '2026-12-10T03:00:06Z',
+        content: `Created At: 2026-12-09T19:00:06-08:00\nCreated the following subagent:\n{\n  "conversationId":  "${subagentChildId}"\n}`,
+      },
+      // Shell command output mentioning a decoy conversation_id must NOT be treated as a child!
+      {
+        step_index: 4,
+        type: 'GENERIC',
+        source: 'MODEL',
+        status: 'DONE',
+        created_at: '2026-12-10T03:00:07Z',
+        content: `Command exited with code 0.\n\nCommand output:\n{"status":"added","conversation_id":"${decoyShellId}"}`,
+      },
+    ]);
+
+    writeTranscript(swarmChildId, [
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        status: 'DONE',
+        created_at: '2026-12-10T03:01:00Z',
+        model: 'gemini-4-neon-xhigh',
+        input_tokens: 20_000,
+        cache_read_tokens: 100_000,
+        output_tokens: 2_000,
+      },
+    ]);
+
+    writeTranscript(subagentChildId, [
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        status: 'DONE',
+        created_at: '2026-12-10T03:02:00Z',
+        model: 'gemini-4-neon-xhigh',
+        input_tokens: 30_000,
+        cache_read_tokens: 200_000,
+        output_tokens: 3_000,
+      },
+      // Depth-2 child (e.g. /boost DeepCoderWorker or swarm helper)
+      {
+        step_index: 2,
+        type: 'GENERIC',
+        source: 'MODEL',
+        status: 'DONE',
+        created_at: '2026-12-10T03:02:10Z',
+        content: `Created the following subagents:\n{\n  "conversationId": "${depth2ChildId}"\n}`,
+      },
+    ]);
+
+    writeTranscript(depth2ChildId, [
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        status: 'DONE',
+        created_at: '2026-12-10T03:03:00Z',
+        model: 'gemini-4-neon-xhigh',
+        input_tokens: 40_000,
+        cache_read_tokens: 300_000,
+        output_tokens: 4_000,
+      },
+    ]);
+
+    writeTranscript(decoyShellId, [
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        status: 'DONE',
+        created_at: '2026-12-10T03:04:00Z',
+        model: 'gemini-4-neon-xhigh',
+        input_tokens: 999_000,
+        cache_read_tokens: 0,
+        output_tokens: 999_000,
+      },
+    ]);
+
+    const state = await getSessionState(parentPath, tempDir, { skipUsername: true });
+    assert.ok(state.transcriptTotals);
+    // Total across parent (10k/50k/1k) + swarm (20k/100k/2k) + subagent (30k/200k/3k) + depth2 (40k/300k/4k)
+    assert.equal(state.transcriptTotals.uncachedIn, 100_000);
+    assert.equal(state.transcriptTotals.cacheRead, 650_000);
+    assert.equal(state.transcriptTotals.out, 10_000);
+    assert.equal(state.transcriptTotals.subagentCount, 3);
+    assert.deepEqual([...state.transcriptTotals.childIds].sort(), [swarmChildId, subagentChildId, depth2ChildId].sort());
+
+    const expectedTotalCost = (100_000 * neonRate.input + 650_000 * neonRate.cacheRead + 10_000 * neonRate.output) / 1e6;
+    const expectedOwnCost = (10_000 * neonRate.input + 50_000 * neonRate.cacheRead + 1_000 * neonRate.output) / 1e6;
+    assert.equal(state.transcriptTotals.costUsd.toFixed(6), expectedTotalCost.toFixed(6));
+    assert.equal(state.transcriptTotals.own.costUsd.toFixed(6), expectedOwnCost.toFixed(6));
+    assert.equal(state.transcriptTotals.own.uncachedIn, 10_000);
+
+    // lastTurn must stay the parent's own last turn (NOT overwritten by child!)
+    assert.deepEqual(state.transcriptTotals.lastTurn, {
+      input_tokens: 10_000,
+      cache_read_input_tokens: 50_000,
+      cache_creation_input_tokens: 0,
+      output_tokens: 1_000,
+    });
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+

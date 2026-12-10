@@ -390,5 +390,269 @@ test('v1 -> v2 ledger migration backfills todayUsd and weekUsd once from brain t
   const expectedToday = 0.5 * carbonRate.input + 0.1 * carbonRate.output;
   assert.equal(totals.todayUsd.toFixed(4), expectedToday.toFixed(4));
   assert.equal(totals.weekUsd.toFixed(4), (expectedYesterday + expectedToday).toFixed(4));
-  assert.equal(readLedger().version, 2);
+  assert.equal(readLedger().version, 3);
+});
+
+test('incremental brain sync includes background swarm/boost subagents in todayUsd, weekUsd, and sessionUsd without double-counting parent+children', () => {
+  const neonRate = getModelPricing('gemini-4-neon-xhigh');
+  const opts = { sevenDayResetAt: new Date(NOON + 5 * DAY_MS) };
+
+  const parentId = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+  const worker1Id = 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
+  const worker2Id = 'cccccccc-cccc-cccc-cccc-cccccccccccc';
+
+  const writeBrainConv = (convId, entries, mtimeMs) => {
+    const dir = path.join(tempDir, 'brain', convId, '.system_generated', 'logs');
+    fs.mkdirSync(dir, { recursive: true });
+    const p = path.join(dir, 'transcript.jsonl');
+    fs.writeFileSync(p, entries.map(e => JSON.stringify(e)).join('\n') + '\n');
+    if (mtimeMs) fs.utimesSync(p, new Date(mtimeMs), new Date(mtimeMs));
+    return p;
+  };
+
+  // Turn 1: parent runs alone, burns 100k uncached input ($0.30)
+  writeBrainConv(parentId, [
+    {
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: new Date(NOON - 60_000).toISOString(),
+      model: 'gemini-4-neon-xhigh',
+      input_tokens: 100_000,
+      cache_read_tokens: 0,
+      output_tokens: 0,
+    },
+  ], NOON - 60_000);
+
+  const parentCost1 = 0.1 * neonRate.input;
+  let totals = getCostTotals(
+    { session_id: parentId, model: { id: 'gemini-4-neon-xhigh' } },
+    opts,
+    deps(NOON),
+    {
+      transcriptTotals: {
+        stepsWithUsage: 1,
+        uncachedIn: 100_000,
+        cacheRead: 0,
+        cacheWrite: 0,
+        out: 0,
+        costUsd: parentCost1,
+        steps: [{ ts: NOON - 60_000, costUsd: parentCost1 }],
+      },
+    }
+  );
+  assert.equal(totals.todayUsd.toFixed(4), parentCost1.toFixed(4));
+  assert.equal(totals.weekUsd.toFixed(4), parentCost1.toFixed(4));
+  assert.equal(totals.sessionUsd.toFixed(4), parentCost1.toFixed(4));
+
+  // Turn 2: two background /swarm workers spawn and burn 1,000,000 + 500,000 input tokens ($3.00 + $1.50),
+  // NEVER invoking agy-hud directly! Meanwhile parent itself hasn't burned more tokens yet.
+  writeBrainConv(worker1Id, [
+    {
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: new Date(NOON + 5_000).toISOString(),
+      model: 'gemini-4-neon-xhigh',
+      input_tokens: 1_000_000,
+      cache_read_tokens: 0,
+      output_tokens: 0,
+    },
+  ], NOON + 5_000);
+  writeBrainConv(worker2Id, [
+    {
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: new Date(NOON + 6_000).toISOString(),
+      model: 'gemini-4-neon-xhigh',
+      input_tokens: 500_000,
+      cache_read_tokens: 0,
+      output_tokens: 0,
+    },
+  ], NOON + 6_000);
+
+  const worker1Cost = 1.0 * neonRate.input;
+  const worker2Cost = 0.5 * neonRate.input;
+  const totalAll = parentCost1 + worker1Cost + worker2Cost;
+
+  // Parent's parser state includes aggregated tree costUsd (parent + children) plus own & childIds
+  totals = getCostTotals(
+    { session_id: parentId, model: { id: 'gemini-4-neon-xhigh' } },
+    opts,
+    deps(NOON + 10_000),
+    {
+      transcriptTotals: {
+        stepsWithUsage: 3,
+        uncachedIn: 1_600_000,
+        cacheRead: 0,
+        cacheWrite: 0,
+        out: 0,
+        costUsd: totalAll,
+        childIds: [worker1Id, worker2Id],
+        own: {
+          stepsWithUsage: 1,
+          uncachedIn: 100_000,
+          cacheRead: 0,
+          cacheWrite: 0,
+          out: 0,
+          costUsd: parentCost1,
+          steps: [{ ts: NOON - 60_000, costUsd: parentCost1 }],
+        },
+        steps: [
+          { ts: NOON - 60_000, costUsd: parentCost1 },
+          { ts: NOON + 5_000, costUsd: worker1Cost },
+          { ts: NOON + 6_000, costUsd: worker2Cost },
+        ],
+      },
+    }
+  );
+
+  // Must equal parent + worker1 + worker2 with ZERO double-counting!
+  assert.equal(totals.todayUsd.toFixed(4), totalAll.toFixed(4));
+  assert.equal(totals.weekUsd.toFixed(4), totalAll.toFixed(4));
+  assert.equal(totals.sessionUsd.toFixed(4), totalAll.toFixed(4));
+  assert.ok(readLedger().sessions[worker1Id], 'worker1 must be tracked individually in daily-cost ledger');
+  assert.ok(readLedger().sessions[worker2Id], 'worker2 must be tracked individually in daily-cost ledger');
+
+  // Even from an unrelated foreground terminal (whose state has NO knowledge of worker1/worker2),
+  // incremental brain sync must still include worker1 & worker2 in todayUsd and weekUsd!
+  const otherTerminalTotals = getCostTotals(
+    { session_id: 'unrelated-fg', model: { id: 'gemini-4-neon-xhigh' } },
+    opts,
+    deps(NOON + 12_000),
+    null
+  );
+  assert.equal(otherTerminalTotals.todayUsd.toFixed(4), totalAll.toFixed(4));
+  assert.equal(otherTerminalTotals.weekUsd.toFixed(4), totalAll.toFixed(4));
+
+  // Turn 3: worker1 appends another 200k input tokens ($0.60)
+  writeBrainConv(worker1Id, [
+    {
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: new Date(NOON + 5_000).toISOString(),
+      model: 'gemini-4-neon-xhigh',
+      input_tokens: 1_000_000,
+      cache_read_tokens: 0,
+      output_tokens: 0,
+    },
+    {
+      step_index: 2,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: new Date(NOON + 20_000).toISOString(),
+      model: 'gemini-4-neon-xhigh',
+      input_tokens: 200_000,
+      cache_read_tokens: 0,
+      output_tokens: 0,
+    },
+  ], NOON + 20_000);
+
+  const extraWorker1 = 0.2 * neonRate.input;
+  const totalAfterTurn3 = totalAll + extraWorker1;
+  totals = getCostTotals(
+    { session_id: parentId, model: { id: 'gemini-4-neon-xhigh' } },
+    opts,
+    deps(NOON + 25_000),
+    {
+      transcriptTotals: {
+        stepsWithUsage: 4,
+        costUsd: totalAfterTurn3,
+        childIds: [worker1Id, worker2Id],
+        own: { stepsWithUsage: 1, costUsd: parentCost1, steps: [{ ts: NOON - 60_000, costUsd: parentCost1 }] },
+      },
+    }
+  );
+  assert.equal(totals.todayUsd.toFixed(4), totalAfterTurn3.toFixed(4));
+  assert.equal(totals.weekUsd.toFixed(4), totalAfterTurn3.toFixed(4));
+  assert.equal(totals.sessionUsd.toFixed(4), totalAfterTurn3.toFixed(4));
+});
+
+test('evicted brain session resumed later in the same week does not double-count carried spend in weekUsd', () => {
+  const neonRate = getModelPricing('gemini-4-neon-xhigh');
+  const opts = { sevenDayResetAt: new Date(NOON + 4 * DAY_MS) };
+  const convId = 'dddddddd-dddd-dddd-dddd-dddddddddddd';
+  const twoDaysAgo = NOON - 2 * DAY_MS;
+
+  const dir = path.join(tempDir, 'brain', convId, '.system_generated', 'logs');
+  fs.mkdirSync(dir, { recursive: true });
+  const p = path.join(dir, 'transcript.jsonl');
+  const step1 = {
+    step_index: 1,
+    type: 'PLANNER_RESPONSE',
+    status: 'DONE',
+    created_at: new Date(twoDaysAgo).toISOString(),
+    model: 'gemini-4-neon-xhigh',
+    input_tokens: 1_000_000,
+    cache_read_tokens: 0,
+    output_tokens: 0,
+  };
+  fs.writeFileSync(p, JSON.stringify(step1) + '\n');
+  fs.utimesSync(p, new Date(twoDaysAgo), new Date(twoDaysAgo));
+
+  // Day 1: recorded ($3.00)
+  getCostTotals({}, opts, deps(twoDaysAgo + 5_000));
+  // Day 3 (48h later): evicted into week.carry ($3.00)
+  let totals = getCostTotals({}, opts, deps(NOON));
+  assert.equal(totals.todayUsd.toFixed(4), '0.0000');
+  assert.equal(totals.weekUsd.toFixed(4), (1.0 * neonRate.input).toFixed(4));
+
+  // Day 3 (+10s): resumed with +500k input ($1.50). Today must be $1.50, Week must be $4.50 (NOT $7.50)!
+  const step2 = {
+    step_index: 2,
+    type: 'PLANNER_RESPONSE',
+    status: 'DONE',
+    created_at: new Date(NOON + 10_000).toISOString(),
+    model: 'gemini-4-neon-xhigh',
+    input_tokens: 500_000,
+    cache_read_tokens: 0,
+    output_tokens: 0,
+  };
+  fs.writeFileSync(p, [step1, step2].map(e => JSON.stringify(e)).join('\n') + '\n');
+  fs.utimesSync(p, new Date(NOON + 10_000), new Date(NOON + 10_000));
+
+  totals = getCostTotals({}, opts, deps(NOON + 15_000));
+  assert.equal(totals.todayUsd.toFixed(4), (0.5 * neonRate.input).toFixed(4));
+  assert.equal(totals.weekUsd.toFixed(4), (1.5 * neonRate.input).toFixed(4));
+});
+
+test('v2 -> v3 ledger migration recovers missing historical subagent spend from brain transcripts', () => {
+  const neonRate = getModelPricing('gemini-4-neon-xhigh');
+  const opts = { sevenDayResetAt: new Date(NOON + 5 * DAY_MS) };
+
+  const writeBrainConv = (convId, entries, mtimeMs) => {
+    const dir = path.join(tempDir, 'brain', convId, '.system_generated', 'logs');
+    fs.mkdirSync(dir, { recursive: true });
+    const p = path.join(dir, 'transcript.jsonl');
+    fs.writeFileSync(p, entries.map(e => JSON.stringify(e)).join('\n') + '\n');
+    fs.utimesSync(p, new Date(mtimeMs), new Date(mtimeMs));
+  };
+
+  writeBrainConv('fg-1', [{
+    step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE',
+    created_at: new Date(NOON - 60_000).toISOString(),
+    model: 'gemini-4-neon-xhigh', input_tokens: 1_000_000, cache_read_tokens: 0, output_tokens: 0,
+  }], NOON - 60_000);
+  writeBrainConv('sub-1', [{
+    step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE',
+    created_at: new Date(NOON - 30_000).toISOString(),
+    model: 'gemini-4-neon-xhigh', input_tokens: 2_000_000, cache_read_tokens: 0, output_tokens: 0,
+  }], NOON - 30_000);
+
+  // Legacy v2 ledger only knew about fg-1, completely missing sub-1
+  fs.writeFileSync(getDailyCostLedgerPath(tempDir), JSON.stringify({
+    version: 2,
+    date: localDateKey(NOON),
+    sessions: {
+      'fg-1': { baseline: 0, weekBaseline: 0, sessionBaseline: 0, total: 1.0 * neonRate.input, ts: NOON - 60_000, fromTranscript: true },
+    },
+    week: { start: NOON - 2 * DAY_MS, carry: 0 },
+  }));
+
+  const totals = getCostTotals({}, opts, deps(NOON));
+  assert.equal(totals.todayUsd.toFixed(4), (3.0 * neonRate.input).toFixed(4));
+  assert.equal(totals.weekUsd.toFixed(4), (3.0 * neonRate.input).toFixed(4));
+  assert.equal(readLedger().version, 3);
 });

@@ -515,8 +515,10 @@ describe('quota-capacity / rollover, jitter, priors & shrinkage blending', () =>
     assert.equal(detectWindowRollover(prev5h, { resetTime: new Date(prev5h.resetMs + 4 * 60_000).toISOString(), remainingFraction: 0.51 }, 'fiveHour', now), false);
     // ResetTime shifted > 5m: rollover
     assert.equal(detectWindowRollover(prev5h, { resetTime: new Date(prev5h.resetMs + 6 * 60_000).toISOString(), remainingFraction: 0.50 }, 'fiveHour', now), true);
-    // Remaining jumped > +0.02: rollover
-    assert.equal(detectWindowRollover(prev5h, { resetTime: new Date(prev5h.resetMs).toISOString(), remainingFraction: 0.55 }, 'fiveHour', now), true);
+    // Remaining jumped > +0.02 WITH SAME resetTime: stale multi-terminal reading, NOT a rollover!
+    assert.equal(detectWindowRollover(prev5h, { resetTime: new Date(prev5h.resetMs).toISOString(), remainingFraction: 0.55 }, 'fiveHour', now), false);
+    // Remaining jumped > +0.02 WITHOUT resetTime: fallback rollover detection still works
+    assert.equal(detectWindowRollover(prev5h, { resetTime: null, remainingFraction: 0.55 }, 'fiveHour', now), true);
     // Now past prevResetMs: rollover
     assert.equal(detectWindowRollover(prev5h, { resetTime: new Date(prev5h.resetMs).toISOString(), remainingFraction: 0.50 }, 'fiveHour', prev5h.resetMs + 1000), true);
 
@@ -1252,6 +1254,383 @@ describe('quota-capacity / multi-session, resumed-session, regression, multi-acc
       const initialTurnUsd = (20_000 * carbonRate.input + 180_000 * carbonRate.cacheRead + 50_000 * carbonRate.output) / 1e6;
       // Observed: initialTurnUsd over 0.03 + $1.00 over 0.02 = (initialTurnUsd + 1.0) / 0.05 (~$31/5h, NOT $200+ spike!)
       assert.equal(est.fiveHour.totalUsd.toFixed(2), ((initialTurnUsd + 1.0) / 0.05).toFixed(2));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('background swarm/subagent brain transcripts fold into liveUnits before quota ticks without double-counting foreground session', () => {
+    const dir = makeTmpDir();
+    try {
+      const t0 = 1_700_000_000_000;
+      const neonRate = getModelPricing('gemini-4-neon-xhigh');
+      const reset5h = new Date(t0 + 5 * 3600_000).toISOString();
+      const resetWeek = new Date(t0 + 7 * 86400_000).toISOString();
+
+      const writeBrain = (convId, entries, mtimeMs) => {
+        const d = path.join(dir, 'brain', convId, '.system_generated', 'logs');
+        fs.mkdirSync(d, { recursive: true });
+        const p = path.join(d, 'transcript.jsonl');
+        fs.writeFileSync(p, entries.map(e => JSON.stringify(e)).join('\n') + '\n');
+        fs.utimesSync(p, new Date(mtimeMs), new Date(mtimeMs));
+      };
+
+      const parentId = 'parent-swarm-1';
+      const worker1Id = 'worker-swarm-1';
+      const worker2Id = 'worker-swarm-2';
+
+      // Baseline at t0 (100% remaining, parent exists with 0 tokens)
+      writeBrain(parentId, [{ step_index: 0, type: 'USER_INPUT', created_at: new Date(t0).toISOString() }], t0);
+      getQuotaCapacityEstimates(
+        { session_id: parentId, model: { id: 'gemini-4-neon-xhigh', display_name: 'Gemini 4 Neon (XHigh)' } },
+        { accountKey: 'acct-swarm', sessionStartedAt: t0 },
+        makeQuotaData(t0, {
+          google5h: { remainingFraction: 1.0, resetTime: reset5h },
+          googleWeek: { remainingFraction: 1.0, resetTime: resetWeek },
+        }),
+        {},
+        { rootDir: () => dir, now: () => t0 }
+      );
+
+      // Parent burns 100k input ($0.30); two swarm workers burn 2M + 1.9M input ($6.00 + $5.70) = $12.00 total!
+      // Server 5h drops 4% (1.00 -> 0.96), weekly drops 1% (1.00 -> 0.99).
+      // True 5h cap = $12.00 / 0.04 = $300.00 (NOT $0.30 / 0.04 = $7.50!).
+      writeBrain(parentId, [
+        { step_index: 0, type: 'USER_INPUT', created_at: new Date(t0).toISOString() },
+        { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: new Date(t0 + 2_000).toISOString(), model: 'gemini-4-neon-xhigh', input_tokens: 100_000, cache_read_tokens: 0, output_tokens: 0 },
+      ], t0 + 2_000);
+      writeBrain(worker1Id, [
+        { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: new Date(t0 + 3_000).toISOString(), model: 'gemini-4-neon-xhigh', input_tokens: 2_000_000, cache_read_tokens: 0, output_tokens: 0 },
+      ], t0 + 3_000);
+      writeBrain(worker2Id, [
+        { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: new Date(t0 + 4_000).toISOString(), model: 'gemini-4-neon-xhigh', input_tokens: 1_900_000, cache_read_tokens: 0, output_tokens: 0 },
+      ], t0 + 4_000);
+
+      const expectedTotalBurn = 4.0 * neonRate.input; // $12.00
+      const est = getQuotaCapacityEstimates(
+        { session_id: parentId, model: { id: 'gemini-4-neon-xhigh', display_name: 'Gemini 4 Neon (XHigh)' } },
+        {
+          accountKey: 'acct-swarm',
+          sessionStartedAt: t0,
+          transcriptTotals: {
+            stepsWithUsage: 3,
+            uncachedIn: 4_000_000,
+            cacheRead: 0,
+            cacheWrite: 0,
+            out: 0,
+            costUsd: expectedTotalBurn,
+            byBucket: { google: { uncachedIn: 4_000_000, cacheRead: 0, cacheWrite: 0, out: 0, costUsd: expectedTotalBurn } },
+            own: {
+              stepsWithUsage: 1,
+              uncachedIn: 100_000,
+              cacheRead: 0,
+              cacheWrite: 0,
+              out: 0,
+              costUsd: 0.1 * neonRate.input,
+              byBucket: { google: { uncachedIn: 100_000, cacheRead: 0, cacheWrite: 0, out: 0, costUsd: 0.1 * neonRate.input } },
+            },
+          },
+        },
+        makeQuotaData(t0, {
+          google5h: { remainingFraction: 0.96, resetTime: reset5h },
+          googleWeek: { remainingFraction: 0.9875, resetTime: resetWeek },
+        }),
+        {},
+        { rootDir: () => dir, now: () => t0 + 10_000 }
+      );
+
+      assert.equal(est.fiveHour.status, 'ready');
+      assert.equal(est.fiveHour.totalUsd.toFixed(2), (expectedTotalBurn / 0.04).toFixed(2));
+      assert.equal(est.weekly.status, 'ready');
+      assert.equal(est.weekly.totalUsd.toFixed(2), (expectedTotalBurn / 0.0125).toFixed(2));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('stale multi-terminal higher remainingFraction with identical resetTime never triggers false rollover or poisons prior', () => {
+    const dir = makeTmpDir();
+    try {
+      const t0 = 1_700_000_000_000;
+      const reset5h = new Date(t0 + 5 * 3600_000).toISOString();
+      const state = { accountKey: 'acct-multi-term', sessionStartedAt: t0 };
+
+      // Baseline at 1.00
+      getQuotaCapacityEstimates(
+        { session_id: 's1', model: { id: 'gemini-4-neon-xhigh' }, context_window: { total_input_tokens: 0, total_output_tokens: 0 } },
+        state,
+        makeQuotaData(t0, { google5h: { remainingFraction: 1.0, resetTime: reset5h } }),
+        {},
+        { rootDir: () => dir, now: () => t0 }
+      );
+
+      // Burn $15 (5M uncached Neon input) over 5% drop -> true 5h totalUsd = $300
+      const est1 = getQuotaCapacityEstimates(
+        { session_id: 's1', model: { id: 'gemini-4-neon-xhigh' }, context_window: { total_input_tokens: 5_000_000, total_output_tokens: 0 } },
+        state,
+        makeQuotaData(t0, { google5h: { remainingFraction: 0.95, resetTime: reset5h } }),
+        {},
+        { rootDir: () => dir, now: () => t0 + 10_000 }
+      );
+      assert.equal(est1.fiveHour.totalUsd.toFixed(2), '300.00');
+
+      // Idle terminal reports stale 0.99 (+4% > UPWARD_JITTER_TOLERANCE) with IDENTICAL reset5h!
+      const afterStale = getQuotaCapacityEstimates(
+        { session_id: 's-idle', model: { id: 'gemini-4-neon-xhigh' }, context_window: { total_input_tokens: 0, total_output_tokens: 0 } },
+        { accountKey: 'acct-multi-term', sessionStartedAt: t0 },
+        makeQuotaData(t0, { google5h: { remainingFraction: 0.99, resetTime: reset5h } }),
+        {},
+        { rootDir: () => dir, now: () => t0 + 15_000 }
+      );
+      // Must NOT roll over, wipe observedUnits, or change totalUsd!
+      assert.equal(afterStale.fiveHour.isPrior, false);
+      assert.equal(afterStale.fiveHour.totalUsd.toFixed(2), '300.00');
+
+      // Next active terminal reports 0.94 (real 1% drop) with +$3.00 spend -> MUST stay $300.00 (NOT collapse to $60 from fake 5% drop!)
+      const afterActive = getQuotaCapacityEstimates(
+        { session_id: 's1', model: { id: 'gemini-4-neon-xhigh' }, context_window: { total_input_tokens: 6_000_000, total_output_tokens: 0 } },
+        state,
+        makeQuotaData(t0, { google5h: { remainingFraction: 0.94, resetTime: reset5h } }),
+        {},
+        { rootDir: () => dir, now: () => t0 + 20_000 }
+      );
+      assert.equal(afterActive.fiveHour.totalUsd.toFixed(2), '300.00');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('extractSessionTokens returns zero instead of leaking Claude transcriptTotals into Google bucket', () => {
+    const tokens = extractSessionTokens(
+      { model: { id: 'gemini-4-neon-xhigh' } },
+      {
+        transcriptTotals: {
+          stepsWithUsage: 176,
+          uncachedIn: 1_527_927,
+          cacheRead: 30_556_055,
+          cacheWrite: 0,
+          out: 128_161,
+          costUsd: 78.365,
+          byBucket: {
+            claude: {
+              uncachedIn: 1_527_927,
+              cacheRead: 30_556_055,
+              cacheWrite: 0,
+              out: 128_161,
+              costUsd: 78.365,
+            },
+          },
+        },
+      },
+      'gemini-4-neon-xhigh'
+    );
+    assert.equal(tokens.totalIn, 0);
+    assert.equal(tokens.out, 0);
+    assert.equal(tokens.cache, 0);
+    assert.equal(tokens.costUsd, 0);
+  });
+
+  test('v3 -> v4 migration clears poisoned priors and recalibrates from brain transcripts including subagents', () => {
+    const dir = makeTmpDir();
+    try {
+      const t0 = 1_700_000_000_000;
+      const neonRate = getModelPricing('gemini-4-neon-xhigh');
+      const reset5h = new Date(t0 + 3 * 3600_000).toISOString(); // openedAt = t0 - 2h
+      const resetWeek = new Date(t0 + 5 * 86400_000).toISOString();
+
+      const writeBrain = (convId, entries, mtimeMs) => {
+        const d = path.join(dir, 'brain', convId, '.system_generated', 'logs');
+        fs.mkdirSync(d, { recursive: true });
+        const p = path.join(d, 'transcript.jsonl');
+        fs.writeFileSync(p, entries.map(e => JSON.stringify(e)).join('\n') + '\n');
+        fs.utimesSync(p, new Date(mtimeMs), new Date(mtimeMs));
+      };
+
+      // $30 fg + $30 swarm = $60 spent in this 5h window (15% used -> true 5h cap = $400)
+      writeBrain('fg-v3', [
+        { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: new Date(t0 - 3600_000).toISOString(), model: 'gemini-4-neon-xhigh', input_tokens: 10_000_000, cache_read_tokens: 0, output_tokens: 0 },
+      ], t0 - 3600_000);
+      writeBrain('swarm-v3', [
+        { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: new Date(t0 - 1800_000).toISOString(), model: 'gemini-4-neon-xhigh', input_tokens: 10_000_000, cache_read_tokens: 0, output_tokens: 0 },
+      ], t0 - 1800_000);
+
+      // Write poisoned v3 ledger (like user's real disk: prior=$19.28, observedUnits=$1.58 over 3.77%)
+      const v3Ledger = {
+        version: 3,
+        accounts: {
+          'acct-v3': {
+            tier: 'Google AI Ultra',
+            lastSeenAt: t0 - 5000,
+            sessions: {},
+            buckets: {
+              google: {
+                prior: { fiveHour: 19.28, weekly: 28.57 },
+                windows: {
+                  fiveHour: {
+                    resetMs: Date.parse(reset5h),
+                    openedAt: Date.parse(reset5h) - 5 * 3600_000,
+                    lastRemaining: 0.85,
+                    hasSubPercentPrecision: true,
+                    liveUnits: 2.48,
+                    lastTickUnits: 1.58,
+                    observedUnits: 1.58,
+                    observedDeltaQ: 0.0377,
+                    observedRawTokens: 6_000_000,
+                    pendingRawTokens: 0,
+                    byModel: { 'gemini-4-neon': { in: 100_000, out: 10_000, cache: 5_890_000 } },
+                    pendingByModel: {},
+                  },
+                  weekly: {
+                    resetMs: Date.parse(resetWeek),
+                    openedAt: Date.parse(resetWeek) - 7 * 86400_000,
+                    lastRemaining: 0.90,
+                    hasSubPercentPrecision: true,
+                    liveUnits: 10,
+                    lastTickUnits: 10,
+                    observedUnits: 10,
+                    observedDeltaQ: 0.10,
+                    observedRawTokens: 10_000_000,
+                    pendingRawTokens: 0,
+                    byModel: { 'gemini-4-neon': { in: 1_000_000, out: 100_000, cache: 8_900_000 } },
+                    pendingByModel: {},
+                  },
+                },
+              },
+            },
+          },
+        },
+      };
+      fs.writeFileSync(getQuotaCapacityLedgerPath(dir), JSON.stringify(v3Ledger));
+
+      const est = getQuotaCapacityEstimates(
+        { session_id: 'fg-v3', model: { id: 'gemini-4-neon-xhigh', display_name: 'Gemini 4 Neon (XHigh)' } },
+        { accountKey: 'acct-v3', sessionStartedAt: t0 - 3600_000 },
+        makeQuotaData(t0, {
+          google5h: { remainingFraction: 0.85, resetTime: reset5h },
+          googleWeek: { remainingFraction: 0.90, resetTime: resetWeek },
+        }),
+        { tierName: 'Google AI Ultra' },
+        { rootDir: () => dir, now: () => t0 }
+      );
+
+      const expectedBurn = 20.0 * neonRate.input; // $60
+      assert.equal(est.fiveHour.status, 'ready');
+      assert.equal(est.fiveHour.isPrior, true);
+      assert.equal(est.fiveHour.totalUsd.toFixed(2), (expectedBurn / 0.15).toFixed(2));
+      assert.equal(est.weekly.status, 'ready');
+      assert.equal(est.weekly.totalUsd.toFixed(2), (expectedBurn / 0.10).toFixed(2));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('switching accounts watermarks brainFiles so Account A brain spend never leaks into Account B', () => {
+    const dir = makeTmpDir();
+    try {
+      const t0 = 1_700_000_000_000;
+      const reset5h = new Date(t0 + 5 * 3600_000).toISOString();
+
+      const writeBrain = (convId, entries, mtimeMs) => {
+        const d = path.join(dir, 'brain', convId, '.system_generated', 'logs');
+        fs.mkdirSync(d, { recursive: true });
+        const p = path.join(d, 'transcript.jsonl');
+        fs.writeFileSync(p, entries.map(e => JSON.stringify(e)).join('\n') + '\n');
+        fs.utimesSync(p, new Date(mtimeMs), new Date(mtimeMs));
+      };
+
+      // Account A starts cleanly at t0
+      getQuotaCapacityEstimates(
+        { session_id: 's-a', model: { id: 'gemini-4-neon-xhigh' }, context_window: { total_input_tokens: 0, total_output_tokens: 0 } },
+        { accountKey: 'alice@example.com', sessionStartedAt: t0 },
+        makeQuotaData(t0, { google5h: { remainingFraction: 1.0, resetTime: reset5h } }),
+        {},
+        { rootDir: () => dir, now: () => t0 }
+      );
+
+      // Account A runs a huge $30 swarm worker
+      writeBrain('alice-swarm', [
+        { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: new Date(t0 + 5_000).toISOString(), model: 'gemini-4-neon-xhigh', input_tokens: 10_000_000, cache_read_tokens: 0, output_tokens: 0 },
+      ], t0 + 5_000);
+
+      // Switch to Account B (already at 0.90) — must watermark alice-swarm WITHOUT crediting $30 into Account B!
+      const bobEst = getQuotaCapacityEstimates(
+        { session_id: 's-b', model: { id: 'gemini-4-neon-xhigh' }, context_window: { total_input_tokens: 0, total_output_tokens: 0 } },
+        { accountKey: 'bob@example.com', sessionStartedAt: t0 + 10_000 },
+        makeQuotaData(t0, { google5h: { remainingFraction: 0.90, resetTime: reset5h } }),
+        {},
+        { rootDir: () => dir, now: () => t0 + 10_000 }
+      );
+      assert.equal(bobEst.fiveHour.status, 'idle');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('background Claude swarm worker spawned during Google foreground session credits Claude bucket without polluting Google bucket', () => {
+    const dir = makeTmpDir();
+    try {
+      const t0 = 1_700_000_000_000;
+      const reset5h = new Date(t0 + 5 * 3600_000).toISOString();
+      const neonRate = getModelPricing('gemini-4-neon-xhigh');
+      const sonnetRate = getModelPricing('claude-sonnet-4-6');
+
+      const writeBrain = (convId, entries, mtimeMs) => {
+        const d = path.join(dir, 'brain', convId, '.system_generated', 'logs');
+        fs.mkdirSync(d, { recursive: true });
+        const p = path.join(d, 'transcript.jsonl');
+        fs.writeFileSync(p, entries.map(e => JSON.stringify(e)).join('\n') + '\n');
+        fs.utimesSync(p, new Date(mtimeMs), new Date(mtimeMs));
+      };
+
+      // Baseline at 100% for both Google and Claude
+      writeBrain('fg-google', [{ step_index: 0, type: 'USER_INPUT', created_at: new Date(t0).toISOString() }], t0);
+      getQuotaCapacityEstimates(
+        { session_id: 'fg-google', model: { id: 'gemini-4-neon-xhigh' } },
+        { accountKey: 'acct-mix', sessionStartedAt: t0 },
+        makeQuotaData(t0, {
+          google5h: { remainingFraction: 1.0, resetTime: reset5h },
+          claude5h: { remainingFraction: 1.0, resetTime: reset5h },
+        }),
+        {},
+        { rootDir: () => dir, now: () => t0 }
+      );
+
+      // Google foreground burns 1M Neon input ($3.00 -> 3% Google drop -> $100 Google cap)
+      // Background Claude worker burns 2M Sonnet input ($6.00 -> 10% Claude drop -> $60 Claude cap)
+      writeBrain('fg-google', [
+        { step_index: 0, type: 'USER_INPUT', created_at: new Date(t0).toISOString() },
+        { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: new Date(t0 + 2_000).toISOString(), model: 'gemini-4-neon-xhigh', input_tokens: 1_000_000, cache_read_tokens: 0, output_tokens: 0 },
+      ], t0 + 2_000);
+      writeBrain('sub-claude', [
+        { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: new Date(t0 + 3_000).toISOString(), model: 'claude-sonnet-4-6', input_tokens: 2_000_000, cache_read_tokens: 0, output_tokens: 0 },
+      ], t0 + 3_000);
+
+      const googleEst = getQuotaCapacityEstimates(
+        { session_id: 'fg-google', model: { id: 'gemini-4-neon-xhigh' } },
+        { accountKey: 'acct-mix', sessionStartedAt: t0 },
+        makeQuotaData(t0, {
+          google5h: { remainingFraction: 0.97, resetTime: reset5h },
+          claude5h: { remainingFraction: 0.90, resetTime: reset5h },
+        }),
+        {},
+        { rootDir: () => dir, now: () => t0 + 10_000 }
+      );
+      assert.equal(googleEst.fiveHour.totalUsd.toFixed(2), ((1.0 * neonRate.input) / 0.03).toFixed(2));
+
+      // Switching HUD view to Claude immediately shows the calibrated Claude budget!
+      const claudeEst = getQuotaCapacityEstimates(
+        { session_id: 'fg-google', model: { id: 'claude-sonnet-4-6' } },
+        { accountKey: 'acct-mix', sessionStartedAt: t0 },
+        makeQuotaData(t0, {
+          google5h: { remainingFraction: 0.97, resetTime: reset5h },
+          claude5h: { remainingFraction: 0.90, resetTime: reset5h },
+        }),
+        {},
+        { rootDir: () => dir, now: () => t0 + 12_000 }
+      );
+      assert.equal(claudeEst.bucket, 'claude');
+      assert.equal(claudeEst.fiveHour.status, 'ready');
+      assert.equal(claudeEst.fiveHour.totalUsd.toFixed(2), ((2.0 * sonnetRate.input) / 0.10).toFixed(2));
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

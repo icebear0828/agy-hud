@@ -8,6 +8,10 @@ const { mergeQuotaWindows, isObservationExpired } = require('./models.js');
 
 const CACHE_PATH = resolveAntigravityPath('agy-hud-quota-cache.json');
 const CACHE_VERSION = 3;
+const PROVIDER_WINDOW_JITTER_MS = {
+  fiveHour: 5 * 60 * 1000,
+  weekly: 30 * 60 * 1000,
+};
 
 function isCachePayloadFresh(raw) {
   return raw &&
@@ -120,6 +124,27 @@ function mergeProviderQuota(prev, incoming, now = Date.now()) {
           const prevWin = windows[winKey];
           if (!winVal.resetTime && prevWin?.resetTime && !isObservationExpired(prevWin, now)) {
             windows[winKey] = { ...winVal, resetTime: prevWin.resetTime };
+          } else if (prevWin && prevWin.resetTime && winVal.resetTime) {
+            const prevResetMs = Date.parse(prevWin.resetTime);
+            const incResetMs = Date.parse(winVal.resetTime);
+            const jitterMs = PROVIDER_WINDOW_JITTER_MS[winKey] || PROVIDER_WINDOW_JITTER_MS.fiveHour;
+            if (Number.isFinite(prevResetMs) && Number.isFinite(incResetMs)) {
+              // Ignore stale readings from an earlier cycle or stale higher remainingFraction
+              // from another terminal within the same quota cycle.
+              if (incResetMs < prevResetMs - jitterMs) {
+                continue;
+              }
+              const sameCycle = Math.abs(incResetMs - prevResetMs) <= jitterMs;
+              if (
+                sameCycle &&
+                typeof prevWin.remainingFraction === 'number' && Number.isFinite(prevWin.remainingFraction) &&
+                typeof winVal.remainingFraction === 'number' && Number.isFinite(winVal.remainingFraction) &&
+                winVal.remainingFraction > prevWin.remainingFraction
+              ) {
+                continue;
+              }
+            }
+            windows[winKey] = winVal;
           } else {
             windows[winKey] = winVal;
           }
