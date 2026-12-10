@@ -204,15 +204,15 @@ const MODEL_PRICING = [
   },
   {
     pattern: /argon/i,
-    input: 2.00,
-    output: 10.00,
-    cacheRead: 0.10,
+    input: 4.00,
+    output: 20.00,
+    cacheRead: 0.20,
   },
   {
     pattern: /carbon/i,
-    input: 2.00,
-    output: 10.00,
-    cacheRead: 0.10,
+    input: 4.00,
+    output: 20.00,
+    cacheRead: 0.20,
   },
   {
     pattern: /hydrogen/i,

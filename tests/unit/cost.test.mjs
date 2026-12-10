@@ -102,11 +102,12 @@ test('exports MODEL_PRICING, DEFAULT_PRICING, and getModelPricing including Gemi
 
   const neon = getModelPricing('Gemini 4 Neon (XHigh)');
   assert.deepEqual(neon, bundledPricing.models['gemini-4-neon']);
-  assert.ok(neon.input > carbon.input, 'Neon must be priced above Carbon per upstream LiteLLM');
+  assert.ok(neon.input > DEFAULT_PRICING.input, 'Neon must not fall back to DEFAULT_PRICING');
 
   const hydrogen = getModelPricing('Gemini 4 Hydrogen (XHigh)');
   assert.deepEqual(hydrogen, bundledPricing.models['gemini-4-hydrogen']);
   assert.ok(hydrogen.input > DEFAULT_PRICING.input, 'Hydrogen must not fall back to DEFAULT_PRICING');
+  assert.ok(carbon.input > hydrogen.input && neon.input > hydrogen.input, 'Carbon and Neon must be priced above Hydrogen');
 
   // Internal Antigravity orchestrator & worker IDs seen in transcript.jsonl
   assert.deepEqual(getModelPricing('gemini-pro-orchestrator-neon'), bundledPricing.models['gemini-4-neon']);

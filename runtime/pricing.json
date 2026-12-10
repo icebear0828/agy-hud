@@ -3,12 +3,12 @@
     "gemini-2.0-flash": {
       "input": 0.15,
       "output": 0.6,
-      "cacheRead": 0.015
+      "cacheRead": 0.0375
     },
     "gemini-2.0-flash-lite": {
       "input": 0.075,
       "output": 0.3,
-      "cacheRead": 0.0075
+      "cacheRead": 0.0188
     },
     "gemini-2.5-computer-use-preview-10-2025": {
       "input": 1.25,
@@ -126,14 +126,14 @@
       "cacheRead": 0.15
     },
     "gemini-4-argon": {
-      "input": 2,
-      "output": 10,
-      "cacheRead": 0.1
+      "input": 4,
+      "output": 20,
+      "cacheRead": 0.2
     },
     "gemini-4-carbon": {
-      "input": 2,
-      "output": 10,
-      "cacheRead": 0.1
+      "input": 4,
+      "output": 20,
+      "cacheRead": 0.2
     },
     "gemini-4-hydrogen": {
       "input": 1.5,

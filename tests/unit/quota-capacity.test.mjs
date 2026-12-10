@@ -864,11 +864,19 @@ describe('quota-capacity / multi-session, resumed-session, regression, multi-acc
     assert.equal(est.totalTokens, null);
   });
 
-  test('Gemini 4 Carbon, Neon, and Hydrogen scale accurately using upstream Gemini pricing (Neon = 2/3 of Carbon, Hydrogen = 4/3 of Carbon)', () => {
+  test('Gemini 4 Carbon, Neon, and Hydrogen scale accurately using upstream Gemini pricing ratios', () => {
     const dir = makeTmpDir();
     try {
       const t0 = 1_700_000_000_000;
       const state = { accountKey: 'acct-carbon', sessionStartedAt: t0 };
+
+      const carbonRate = getModelPricing('Gemini 4 Carbon (High)');
+      const neonRate = getModelPricing('Gemini 4 Neon (XHigh)');
+      const hydrogenRate = getModelPricing('Gemini 4 Hydrogen (XHigh)');
+      const mixBurn = (r) => 0.12 * r.input + 0.12 * r.output + 0.36 * r.cacheRead;
+      const carbonBurnUsd = mixBurn(carbonRate);
+      const neonBurnUsd = mixBurn(neonRate);
+      const hydrogenBurnUsd = mixBurn(hydrogenRate);
 
       getQuotaCapacityEstimates(
         { session_id: 's1', model: { id: 'gemini-4-carbon-high', display_name: 'Gemini 4 Carbon (High)' }, context_window: { total_input_tokens: 0, total_output_tokens: 0 } },
@@ -878,7 +886,7 @@ describe('quota-capacity / multi-session, resumed-session, regression, multi-acc
         { rootDir: () => dir, now: () => t0 }
       );
 
-      // Burn 600k tokens on Carbon ($2/$10/$0.10) -> 6% drop -> Carbon total = 10M
+      // Burn 600k tokens on Carbon (120k uncached in, 120k out, 360k cache) -> 6% drop -> Carbon total = 10M
       const carbonEst = getQuotaCapacityEstimates(
         {
           session_id: 's1',
@@ -895,7 +903,7 @@ describe('quota-capacity / multi-session, resumed-session, regression, multi-acc
       assert.equal(carbonEst.modelName, 'Gemini 4 Carbon');
       assert.equal(carbonEst.fiveHour.totalTokens, 10_000_000);
 
-      // Switch to Neon ($3/$15/$0.15 = exact 1.5x Carbon) -> total scales to 2/3 (6,666,667), NOT 15x higher!
+      // Switch to Neon -> total scales by exact upstream Carbon/Neon pricing ratio
       const neonEst = getQuotaCapacityEstimates(
         {
           session_id: 's2',
@@ -908,9 +916,9 @@ describe('quota-capacity / multi-session, resumed-session, regression, multi-acc
         { rootDir: () => dir, now: () => t0 + 10_000 }
       );
       assert.equal(neonEst.modelName, 'Gemini 4 Neon');
-      assert.equal(neonEst.fiveHour.totalTokens, Math.round(10_000_000 / 1.5));
+      assert.equal(neonEst.fiveHour.totalTokens, Math.round(10_000_000 * (carbonBurnUsd / neonBurnUsd)));
 
-      // Switch to Hydrogen ($1.5/$7.5/$0.075 = exact 0.75x Carbon) -> total scales to 4/3 (13,333,333)
+      // Switch to Hydrogen -> total scales by exact upstream Carbon/Hydrogen pricing ratio
       const hydrogenEst = getQuotaCapacityEstimates(
         {
           session_id: 's3',
@@ -923,7 +931,7 @@ describe('quota-capacity / multi-session, resumed-session, regression, multi-acc
         { rootDir: () => dir, now: () => t0 + 15_000 }
       );
       assert.equal(hydrogenEst.modelName, 'Gemini 4 Hydrogen');
-      assert.equal(hydrogenEst.fiveHour.totalTokens, Math.round(10_000_000 / 0.75));
+      assert.equal(hydrogenEst.fiveHour.totalTokens, Math.round(10_000_000 * (carbonBurnUsd / hydrogenBurnUsd)));
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
