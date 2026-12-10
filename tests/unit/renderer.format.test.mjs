@@ -3,6 +3,8 @@ import assert from 'node:assert';
 import { abbreviateDisplayName, compactModelName, formatQuotaPercent } from '../../runtime/renderer.js';
 import {
   extractModelFamilyAndTier,
+  formatAddedDirEntries,
+  formatAddedDirsInline,
   formatDuration,
   formatGitStatusSuffix,
   formatOrchestratorBadge,
@@ -200,6 +202,32 @@ describe('renderer / format helpers', () => {
       assert.equal(stripAnsi(formatGitStatusSuffix({ ahead: 3, behind: 0 }, { unicode: true })), ' ↑3');
       assert.equal(stripAnsi(formatGitStatusSuffix({ ahead: 0, behind: 4 }, { unicode: false })), ' v4');
       assert.equal(stripAnsi(formatGitStatusSuffix({ staged: true, ahead: 0, behind: 0 })), '+');
+    });
+  });
+
+  describe('formatAddedDirEntries & formatAddedDirsInline', () => {
+    const stripAnsi = (str) => String(str || '').replace(/\x1b\[[0-9;]*m/g, '');
+
+    test('disambiguates duplicate basenames, enforces default maxAddedDirs=2, truncates long names, and sanitizes escapes', () => {
+      const entries = formatAddedDirEntries(
+        '/work/svc-a/api',
+        'api',
+        ['/work/svc-b/api', '/work/very-long-workspace-directory-name-exceeding-cap', '/work/extra'],
+        {
+          '/work/svc-b/api': 'feature/extremely-long-branch-name',
+          '/work/very-long-workspace-directory-name-exceeding-cap': 'main\x1b]52;c;evil\x07',
+        }
+      );
+      assert.equal(entries.length, 3);
+      assert.equal(entries[0].label, 'svc-b/api');
+
+      const inline = formatAddedDirsInline(entries, { ellipsis: '...' });
+      const plain = stripAnsi(inline);
+      assert.match(plain, /^\+svc-b\/api\(feature\/extreme\.\.\.\) \+very-long-workspace-d\.\.\.\(main\) \+1$/);
+      assert.doesNotMatch(inline, /\x1b\]52|\x07/);
+
+      assert.equal(formatAddedDirsInline(entries, { maxAddedDirs: 0 }), '');
+      assert.equal(formatAddedDirsInline([], { maxAddedDirs: 2 }), '');
     });
   });
 

@@ -1,6 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const { fileURLToPath } = require('url');
 const { execFileSync } = require('child_process');
 const {
   getAntigravityRoots,
@@ -10,9 +11,16 @@ const {
 const { FIVE_HOUR_WINDOW_THRESHOLD_MS } = require('./quota/models.js');
 const { getModelPricing } = require('./cost.js');
 
+const HISTORY_CACHE_VERSION = 2;
+const WORKSPACE_URIS_CACHE_VERSION = 1;
+const WORKSPACE_URIS_CACHE_MAX = 200;
+
+function getHomeDir() {
+  return process.env.HOME || process.env.USERPROFILE || os.homedir();
+}
+
 function getGeminiHome() {
-  const home = process.env.HOME || process.env.USERPROFILE || os.homedir();
-  return path.join(home, '.gemini');
+  return path.join(getHomeDir(), '.gemini');
 }
 
 /**
@@ -654,10 +662,14 @@ function parseGitStatusPorcelainV2(output) {
  * @param {string} cwd
  * @returns {{ gitDir: string, commonDir: string }|null}
  */
-function resolveGitRepoFast(cwd) {
+function resolveGitRepoFast(cwd, options = {}) {
   const baseDir = path.resolve(cwd || process.cwd());
-  const envGitDir = typeof process.env.GIT_DIR === 'string' ? process.env.GIT_DIR.trim() : '';
-  const envCommonDir = typeof process.env.GIT_COMMON_DIR === 'string' ? process.env.GIT_COMMON_DIR.trim() : '';
+  const ignoreEnv = options?.ignoreEnv === true;
+  const maxDepth = typeof options?.maxDepth === 'number' && Number.isFinite(options.maxDepth) && options.maxDepth >= 0
+    ? Math.floor(options.maxDepth)
+    : Infinity;
+  const envGitDir = !ignoreEnv && typeof process.env.GIT_DIR === 'string' ? process.env.GIT_DIR.trim() : '';
+  const envCommonDir = !ignoreEnv && typeof process.env.GIT_COMMON_DIR === 'string' ? process.env.GIT_COMMON_DIR.trim() : '';
 
   const resolveCommonDir = (gitDir) => {
     if (envCommonDir) {
@@ -686,7 +698,8 @@ function resolveGitRepoFast(cwd) {
   }
 
   let dir = baseDir;
-  while (true) {
+  let depth = 0;
+  while (depth <= maxDepth) {
     const dotGit = path.join(dir, '.git');
     let stat = null;
     try {
@@ -719,6 +732,7 @@ function resolveGitRepoFast(cwd) {
     const parent = path.dirname(dir);
     if (parent === dir) break;
     dir = parent;
+    depth += 1;
   }
 
   return null;
@@ -754,6 +768,404 @@ function readGitHeadBranchFast(gitDir) {
     }
   } catch {}
   return null;
+}
+
+function resolveConversationId(agyData) {
+  if (typeof agyData?.conversation_id === 'string' && agyData.conversation_id.trim()) {
+    return agyData.conversation_id.trim();
+  }
+  if (typeof agyData?.session_id === 'string' && agyData.session_id.trim()) {
+    return agyData.session_id.trim();
+  }
+  return '';
+}
+
+function resolveMaxAddedDirs(value, fallback = 2) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+    ? Math.floor(value)
+    : fallback;
+}
+
+function cleanRawDirArg(raw) {
+  if (typeof raw !== 'string') return null;
+  let trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2)
+  ) {
+    trimmed = trimmed.slice(1, -1).trim();
+    if (!trimmed) return null;
+  }
+
+  if (!/^file:\/\//i.test(trimmed) && process.platform !== 'win32') {
+    trimmed = trimmed.replace(/\\ /g, ' ');
+  }
+  return trimmed;
+}
+
+function isRelativeRawDirArg(raw) {
+  const cleaned = cleanRawDirArg(raw);
+  if (!cleaned) return false;
+  if (/^file:\/\//i.test(cleaned)) return false;
+  if (cleaned === '~' || /^~[\\/]/.test(cleaned)) return false;
+  return !path.isAbsolute(cleaned);
+}
+
+function normalizeDirPath(raw, baseDir = null) {
+  const cleaned = cleanRawDirArg(raw);
+  if (!cleaned) return null;
+
+  let fsPath = cleaned;
+  if (/^file:\/\//i.test(cleaned)) {
+    try {
+      fsPath = fileURLToPath(cleaned);
+    } catch {
+      let stripped = cleaned.replace(/^file:\/\//i, '').replace(/^localhost(?=\/)/i, '');
+      try {
+        stripped = decodeURIComponent(stripped);
+      } catch {}
+      if (process.platform === 'win32' && /^\/[a-zA-Z]:[\\/]/.test(stripped)) {
+        stripped = stripped.slice(1);
+      }
+      fsPath = stripped;
+    }
+  } else if (fsPath === '~') {
+    fsPath = getHomeDir();
+  } else if (/^~[\\/]/.test(fsPath)) {
+    fsPath = path.join(getHomeDir(), fsPath.slice(2));
+  }
+
+  if (!path.isAbsolute(fsPath) && typeof baseDir === 'string' && baseDir.trim()) {
+    return path.resolve(baseDir.trim(), fsPath);
+  }
+  return path.resolve(fsPath);
+}
+
+function canonicalDirKey(dirPath) {
+  let resolved;
+  try {
+    const realpathFn = typeof fs.realpathSync.native === 'function'
+      ? fs.realpathSync.native
+      : fs.realpathSync;
+    resolved = realpathFn(dirPath);
+  } catch {
+    resolved = path.resolve(dirPath);
+  }
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function isExistingDirectory(dirPath) {
+  try {
+    return fs.statSync(dirPath).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function parseAddDirCommand(display) {
+  if (typeof display !== 'string') return null;
+  const trimmed = display.trim();
+  const match = /^\/add-dir(?:\s+(.+))?$/.exec(trimmed);
+  if (!match || !match[1]) return null;
+  const arg = match[1].trim();
+  return arg || null;
+}
+
+function writeJsonAtomic(filePath, data) {
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(tmp, JSON.stringify(data), { mode: 0o600 });
+    fs.renameSync(tmp, filePath);
+  } catch {
+    try { fs.unlinkSync(tmp); } catch {}
+  }
+}
+
+function statFileMeta(filePath) {
+  try {
+    const st = fs.statSync(filePath);
+    return { size: st.size, mtimeMs: st.mtimeMs };
+  } catch {
+    return null;
+  }
+}
+
+function loadNodeSqliteQuietly(loader = () => require('node:sqlite')) {
+  const origEmitWarning = process.emitWarning;
+  if (typeof origEmitWarning === 'function') {
+    process.emitWarning = function patchedEmitWarning(warning, ...args) {
+      const msg = typeof warning === 'string' ? warning : (warning && warning.message) || '';
+      const type = typeof args[0] === 'string' ? args[0] : (args[0]?.type || warning?.name || '');
+      if (/sqlite/i.test(String(msg)) && /ExperimentalWarning/i.test(`${type} ${msg}`)) {
+        return;
+      }
+      return origEmitWarning.call(process, warning, ...args);
+    };
+  }
+  try {
+    const mod = loader();
+    return mod && typeof mod.DatabaseSync === 'function' ? mod.DatabaseSync : null;
+  } catch {
+    return null;
+  } finally {
+    if (typeof origEmitWarning === 'function') {
+      process.emitWarning = origEmitWarning;
+    }
+  }
+}
+
+let _cachedDatabaseSync = undefined;
+function getNodeSqliteDatabaseSync() {
+  if (_cachedDatabaseSync !== undefined) return _cachedDatabaseSync;
+  _cachedDatabaseSync = loadNodeSqliteQuietly();
+  return _cachedDatabaseSync;
+}
+
+/**
+ * Optional SQLite reader for `conversation_summaries.db` `workspace_uris`
+ * (captures initial workspaces including `--add-dir` launch flags).
+ * Caches per-conversation lookups by `(dbPath, size, mtimeMs, walSize, walMtimeMs)`
+ * so repeated statusline ticks avoid loading `node:sqlite` or re-opening the DB.
+ * Suppresses Node 22.5–23.x `ExperimentalWarning` on stderr and gracefully returns `[]`
+ * on Node <22.5 where `node:sqlite` is unavailable.
+ *
+ * @param {string} conversationId
+ * @param {{ DatabaseSync?: Function }} [options={}]
+ * @returns {string[]}
+ */
+function readConversationWorkspaceUris(conversationId, options = {}) {
+  if (!conversationId || typeof conversationId !== 'string') return [];
+  const dbPath = resolveAntigravityPath('conversation_summaries.db');
+  const dbMeta = statFileMeta(dbPath);
+  if (!dbMeta) return [];
+
+  const walMeta = statFileMeta(`${dbPath}-wal`);
+  const walSize = walMeta ? walMeta.size : 0;
+  const walMtimeMs = walMeta ? walMeta.mtimeMs : 0;
+  const cachePath = resolveAntigravityPath(path.join('speed-cache', 'workspace-uris.v1.json'));
+
+  let byConv = Object.create(null);
+  try {
+    const cached = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+    if (
+      cached &&
+      cached.v === WORKSPACE_URIS_CACHE_VERSION &&
+      cached.dbPath === dbPath &&
+      cached.size === dbMeta.size &&
+      cached.mtimeMs === dbMeta.mtimeMs &&
+      cached.walSize === walSize &&
+      cached.walMtimeMs === walMtimeMs &&
+      isObject(cached.byConv)
+    ) {
+      if (Object.hasOwn(cached.byConv, conversationId) && Array.isArray(cached.byConv[conversationId])) {
+        return cached.byConv[conversationId];
+      }
+      byConv = Object.assign(Object.create(null), cached.byConv);
+    }
+  } catch {}
+
+  const DatabaseSync = options?.DatabaseSync !== undefined
+    ? options.DatabaseSync
+    : getNodeSqliteDatabaseSync();
+  if (typeof DatabaseSync !== 'function') return [];
+
+  let db = null;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true, timeout: 100 });
+    // Enforce busy timeout on Node 22.5-22.15 where constructor `timeout` option is ignored.
+    if (typeof db.exec === 'function') {
+      try { db.exec('PRAGMA busy_timeout = 100'); } catch {}
+    }
+    const row = db
+      .prepare('SELECT workspace_uris FROM conversation_summaries WHERE conversation_id = ?')
+      .get(conversationId);
+    let uris = [];
+    if (row && typeof row.workspace_uris === 'string') {
+      try {
+        const parsed = JSON.parse(row.workspace_uris);
+        if (Array.isArray(parsed)) {
+          uris = parsed.filter(u => typeof u === 'string' && u.trim());
+        }
+      } catch {}
+    }
+
+    const keys = Object.keys(byConv);
+    if (keys.length >= WORKSPACE_URIS_CACHE_MAX && !Object.hasOwn(byConv, conversationId)) {
+      delete byConv[keys[0]];
+    }
+    byConv[conversationId] = uris;
+    writeJsonAtomic(cachePath, {
+      v: WORKSPACE_URIS_CACHE_VERSION,
+      dbPath,
+      size: dbMeta.size,
+      mtimeMs: dbMeta.mtimeMs,
+      walSize,
+      walMtimeMs,
+      byConv,
+    });
+    return uris;
+  } catch {
+    return [];
+  } finally {
+    if (db) {
+      try { db.close(); } catch {}
+    }
+  }
+}
+
+/**
+ * Pure-JS reader for runtime `/add-dir` slash commands logged in `history.jsonl`.
+ * Cached by `(historyPath, size, mtimeMs)` under `speed-cache/` so repeated ticks
+ * avoid re-scanning `history.jsonl`. Entries lacking `entry.workspace` with relative
+ * paths are stored unresolved so caller `fallbackCwd` never poisons other conversations.
+ *
+ * @param {string} conversationId
+ * @param {string|null} [fallbackCwd=null]
+ * @returns {string[]}
+ */
+function readHistoryAddedDirs(conversationId, fallbackCwd = null) {
+  if (!conversationId || typeof conversationId !== 'string') return [];
+  const historyPath = resolveAntigravityPath('history.jsonl');
+  const stat = statFileMeta(historyPath);
+  if (!stat) return [];
+
+  const cachePath = resolveAntigravityPath(path.join('speed-cache', 'history-added-dirs.v2.json'));
+  let byConv = null;
+  try {
+    const cached = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+    if (
+      cached &&
+      cached.v === HISTORY_CACHE_VERSION &&
+      cached.historyPath === historyPath &&
+      cached.size === stat.size &&
+      cached.mtimeMs === stat.mtimeMs &&
+      isObject(cached.byConv)
+    ) {
+      byConv = cached.byConv;
+    }
+  } catch {}
+
+  if (!byConv) {
+    byConv = Object.create(null);
+    try {
+      const content = fs.readFileSync(historyPath, 'utf8');
+      for (const line of content.split('\n')) {
+        if (!line || !line.includes('/add-dir')) continue;
+        try {
+          const entry = JSON.parse(line);
+          if (!entry || entry.type !== 'slash_command') continue;
+          const convId = typeof entry.conversationId === 'string' ? entry.conversationId.trim() : '';
+          if (!convId) continue;
+          const rawArg = parseAddDirCommand(entry.display);
+          if (!rawArg) continue;
+
+          const entryWorkspace = (typeof entry.workspace === 'string' && entry.workspace.trim())
+            ? entry.workspace.trim()
+            : null;
+          const item = (!entryWorkspace && isRelativeRawDirArg(rawArg))
+            ? { path: rawArg, relative: true }
+            : { path: normalizeDirPath(rawArg, entryWorkspace), relative: false };
+          if (!item.path) continue;
+
+          if (!Object.hasOwn(byConv, convId)) byConv[convId] = [];
+          if (!byConv[convId].some(existing => existing.path === item.path && existing.relative === item.relative)) {
+            byConv[convId].push(item);
+          }
+        } catch {}
+      }
+      writeJsonAtomic(cachePath, {
+        v: HISTORY_CACHE_VERSION,
+        historyPath,
+        size: stat.size,
+        mtimeMs: stat.mtimeMs,
+        byConv,
+      });
+    } catch {
+      return [];
+    }
+  }
+
+  const rawItems = Object.hasOwn(byConv, conversationId) && Array.isArray(byConv[conversationId])
+    ? byConv[conversationId]
+    : [];
+  const seen = new Set();
+  const dirs = [];
+  for (const item of rawItems) {
+    if (!item || typeof item.path !== 'string') continue;
+    const resolved = item.relative
+      ? normalizeDirPath(item.path, fallbackCwd)
+      : item.path;
+    if (!resolved || !isExistingDirectory(resolved)) continue;
+    const key = canonicalDirKey(resolved);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    dirs.push(resolved);
+  }
+  return dirs;
+}
+
+/**
+ * Resolve additional workspace directories added to the active session.
+ * Priority:
+ *   1. Native stdin fields (`workspace.added_dirs`, `additional_dirs`, `workspace_dirs`, `dirs`)
+ *   2. Initial conversation snapshot in `conversation_summaries.db` (Node 22.5+, cached)
+ *   3. Runtime `/add-dir` slash commands logged in `history.jsonl` (Node 20+, cross-platform)
+ *
+ * Filters non-existent / removed directories across all sources and deduplicates
+ * canonically while excluding only `cwd` (preserving `project_dir` if distinct).
+ *
+ * @param {string} cwd
+ * @param {Object|null} [agyData=null]
+ * @returns {string[]}
+ */
+function getAddedDirs(cwd, agyData = null) {
+  const candidates = [];
+  const ws = agyData?.workspace;
+  for (const list of [ws?.added_dirs, ws?.additional_dirs, ws?.workspace_dirs, ws?.dirs, agyData?.workspace_dirs]) {
+    if (Array.isArray(list)) candidates.push(...list);
+  }
+
+  const conversationId = resolveConversationId(agyData);
+  if (conversationId) {
+    candidates.push(...readConversationWorkspaceUris(conversationId));
+    candidates.push(...readHistoryAddedDirs(conversationId, cwd));
+  }
+
+  if (candidates.length === 0) return [];
+
+  // Only exclude `cwd` (displayed as primary currentDir); do not hide
+  // `workspace.project_dir` when it differs from `current_dir`.
+  const seen = new Set();
+  if (cwd) seen.add(canonicalDirKey(cwd));
+
+  const added = [];
+  for (const raw of candidates) {
+    const normalized = normalizeDirPath(raw, cwd);
+    if (!normalized || !isExistingDirectory(normalized)) continue;
+    const key = canonicalDirKey(normalized);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    added.push(normalized);
+  }
+  return added;
+}
+
+/**
+ * Fast zero-subprocess `.git/HEAD` reader for secondary workspace directories.
+ * Walks upward without an artificial depth cap by default, ignores ambient `GIT_DIR`
+ * so secondary workspaces stay isolated, and supports worktrees + SHA-256 OIDs.
+ *
+ * @param {string} startDir
+ * @param {number} [maxDepth=Infinity]
+ * @returns {string|null}
+ */
+function readGitBranchFast(startDir, maxDepth = Infinity) {
+  if (!startDir || typeof startDir !== 'string') return null;
+  const repo = resolveGitRepoFast(startDir, { ignoreEnv: true, maxDepth });
+  return repo ? readGitHeadBranchFast(repo.gitDir) : null;
 }
 
 function configFileHasHooksPath(filePath) {
@@ -1215,6 +1627,17 @@ async function getSessionState(transcriptPath, customCwd = null, options = {}) {
     ? ''
     : (getActiveAccountEmail(options) || getFallbackUsername());
   const currentDir = path.basename(cwd);
+  const maxAddedDirs = resolveMaxAddedDirs(display.maxAddedDirs, 2);
+  const addedDirs = display.showAddedDirs !== false && maxAddedDirs > 0 && options?.agyData
+    ? getAddedDirs(cwd, options.agyData)
+    : [];
+  const addedDirBranches = {};
+  if (addedDirs.length > 0 && display.showAddedDirBranches !== false) {
+    for (const dir of addedDirs.slice(0, maxAddedDirs)) {
+      const b = readGitBranchFast(dir);
+      if (b) addedDirBranches[dir] = b;
+    }
+  }
   const state = {
     steps,
     branch,
@@ -1224,6 +1647,9 @@ async function getSessionState(transcriptPath, customCwd = null, options = {}) {
     mcpCount,
     hooksCount,
     currentDir,
+    cwd,
+    addedDirs,
+    addedDirBranches,
     username,
     maxHistoricalCache,
     transcriptPath,
@@ -1336,6 +1762,15 @@ function parseAgyQuota(quotaObj) {
 module.exports = {
   getSessionState,
   getActiveAccountEmail,
+  resolveConversationId,
+  getAddedDirs,
+  readConversationWorkspaceUris,
+  loadNodeSqliteQuietly,
+  readHistoryAddedDirs,
+  parseAddDirCommand,
+  normalizeDirPath,
+  readGitBranchFast,
+  writeJsonAtomic,
   isOrchestratorModelName,
   isOrchestratorModel,
   getOrchestratorConfig,

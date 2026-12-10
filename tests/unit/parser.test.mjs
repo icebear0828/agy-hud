@@ -15,6 +15,14 @@ const require = createRequire(import.meta.url);
 const {
   getSessionState,
   getActiveAccountEmail,
+  getAddedDirs,
+  readConversationWorkspaceUris,
+  loadNodeSqliteQuietly,
+  readHistoryAddedDirs,
+  parseAddDirCommand,
+  normalizeDirPath,
+  readGitBranchFast,
+  writeJsonAtomic,
   isOrchestratorModelName,
   isOrchestratorModel,
   getOrchestratorConfig,
@@ -1336,6 +1344,312 @@ test('resolveGitRepoFast, readGitHeadBranchFast, and hasCustomHooksPath handle e
     if (prevGlobalCfg === undefined) delete process.env.GIT_CONFIG_GLOBAL;
     else process.env.GIT_CONFIG_GLOBAL = prevGlobalCfg;
     fs.rmSync(baseDir, { recursive: true, force: true });
+  }
+});
+
+test('parseAddDirCommand and normalizeDirPath handle tilde, quotes, file URLs, and relative paths', () => {
+  assert.equal(parseAddDirCommand('/add-dir ~/repos/api/'), '~/repos/api/');
+  assert.equal(parseAddDirCommand('  /add-dir   "/tmp/my repo"  '), '"/tmp/my repo"');
+  assert.equal(parseAddDirCommand('/add-dir'), null);
+  assert.equal(parseAddDirCommand('mentioning /add-dir /tmp in chat'), null);
+
+  const home = process.env.HOME || process.env.USERPROFILE || os.homedir();
+  assert.equal(normalizeDirPath('~/repos/api/'), path.resolve(home, 'repos', 'api'));
+  assert.equal(normalizeDirPath('"/tmp/my repo"'), path.resolve('/tmp/my repo'));
+  if (process.platform !== 'win32') {
+    assert.equal(normalizeDirPath('/tmp/my\\ repo'), path.resolve('/tmp/my repo'));
+    assert.equal(normalizeDirPath('file:///tmp/workspace'), path.resolve('/tmp/workspace'));
+  }
+  assert.equal(normalizeDirPath('../sibling', path.resolve('/tmp/base/current')), path.resolve('/tmp/base/sibling'));
+});
+
+test('readHistoryAddedDirs parses slash_command entries, isolates relative-path cache across conversations, and invalidates on append', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hud-history-dirs-'));
+  const dataDir = path.join(tmpDir, 'data');
+  const repoA = path.join(tmpDir, 'repoA');
+  const repoB = path.join(tmpDir, 'repoB');
+  const projA = path.join(tmpDir, 'projA');
+  const projB = path.join(tmpDir, 'projB');
+  const sharedA = path.join(projA, 'shared');
+  const sharedB = path.join(projB, 'shared');
+  const prevDataDir = process.env.AGY_HUD_DATA_DIR;
+
+  try {
+    for (const d of [dataDir, repoA, repoB, projA, projB, sharedA, sharedB]) {
+      fs.mkdirSync(d, { recursive: true });
+    }
+    process.env.AGY_HUD_DATA_DIR = dataDir;
+
+    const historyPath = path.join(dataDir, 'history.jsonl');
+    fs.writeFileSync(historyPath, [
+      JSON.stringify({ display: '/add-dir', conversationId: 'conv-1', type: 'slash_command', workspace: tmpDir }),
+      JSON.stringify({ display: `/add-dir ${repoA}`, conversationId: 'conv-1', type: 'slash_command', workspace: tmpDir }),
+      JSON.stringify({ display: `/add-dir ${path.join(tmpDir, 'does-not-exist')}`, conversationId: 'conv-1', type: 'slash_command', workspace: tmpDir }),
+      JSON.stringify({ display: `/add-dir ${repoB}`, conversationId: 'conv-1', workspace: tmpDir }), // normal chat, not slash_command
+      JSON.stringify({ display: '/add-dir ./shared', conversationId: 'conv-rel', type: 'slash_command' }), // missing entry.workspace!
+      '',
+    ].join('\n'));
+
+    // First read is for conv-1 with fallbackCwd = projB; must NOT poison conv-rel's relative entry with projB
+    assert.deepEqual(readHistoryAddedDirs('conv-1', projB), [path.resolve(repoA)]);
+    assert.deepEqual(readHistoryAddedDirs('conv-1', projB), [path.resolve(repoA)]);
+
+    // Reading conv-rel from cache resolves ./shared against conv-rel's own fallbackCwd, never projB
+    assert.deepEqual(readHistoryAddedDirs('conv-rel', projA), [path.resolve(sharedA)]);
+    assert.deepEqual(readHistoryAddedDirs('conv-rel', projB), [path.resolve(sharedB)]);
+
+    // Prototype property names must never leak non-array entries from byConv
+    assert.deepEqual(readHistoryAddedDirs('toString', projA), []);
+    assert.deepEqual(readHistoryAddedDirs('constructor', projA), []);
+
+    // Appending a new slash_command invalidates cache via size/mtimeMs
+    fs.appendFileSync(historyPath, JSON.stringify({
+      display: '/add-dir ./repoB',
+      conversationId: 'conv-1',
+      type: 'slash_command',
+      workspace: tmpDir,
+    }) + '\n');
+    assert.deepEqual(readHistoryAddedDirs('conv-1', tmpDir), [path.resolve(repoA), path.resolve(repoB)]);
+  } finally {
+    if (prevDataDir === undefined) delete process.env.AGY_HUD_DATA_DIR;
+    else process.env.AGY_HUD_DATA_DIR = prevDataDir;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('writeJsonAtomic removes orphan .tmp file when rename fails', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hud-atomic-fail-'));
+  try {
+    // Target is an existing directory, forcing fs.renameSync(tmp, target) to fail
+    const dirTarget = path.join(tmpDir, 'occupied-dir');
+    fs.mkdirSync(dirTarget, { recursive: true });
+    writeJsonAtomic(dirTarget, { ok: true });
+    const leftovers = fs.readdirSync(tmpDir).filter(name => name.endsWith('.tmp'));
+    assert.deepEqual(leftovers, []);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('getAddedDirs merges stdin and history, filters missing dirs from stdin, dedupes canonically, and keeps project_dir distinct from cwd', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hud-added-merge-'));
+  const dataDir = path.join(tmpDir, 'data');
+  const dirPrimary = path.join(tmpDir, 'primary');
+  const dirProject = path.join(tmpDir, 'project');
+  const dirExtra = path.join(tmpDir, 'extra');
+  const dirGhost = path.join(tmpDir, 'deleted-worktree');
+  const prevDataDir = process.env.AGY_HUD_DATA_DIR;
+
+  try {
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.mkdirSync(dirPrimary, { recursive: true });
+    fs.mkdirSync(dirProject, { recursive: true });
+    fs.mkdirSync(dirExtra, { recursive: true });
+    process.env.AGY_HUD_DATA_DIR = dataDir;
+
+    fs.writeFileSync(path.join(dataDir, 'history.jsonl'), [
+      JSON.stringify({ display: `/add-dir ${dirExtra}`, conversationId: 'conv-merge', type: 'slash_command', workspace: dirProject }),
+      JSON.stringify({ display: `/add-dir ${dirPrimary}`, conversationId: 'conv-merge', type: 'slash_command', workspace: dirProject }),
+      '',
+    ].join('\n'));
+
+    const added = getAddedDirs(dirPrimary, {
+      conversation_id: 'conv-merge',
+      workspace: {
+        current_dir: dirPrimary,
+        project_dir: dirProject,
+        added_dirs: [dirProject, dirPrimary, dirGhost],
+      },
+    });
+    assert.deepEqual(added, [path.resolve(dirProject), path.resolve(dirExtra)]);
+  } finally {
+    if (prevDataDir === undefined) delete process.env.AGY_HUD_DATA_DIR;
+    else process.env.AGY_HUD_DATA_DIR = prevDataDir;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('loadNodeSqliteQuietly suppresses SQLite ExperimentalWarning, forwards other warnings, and restores process.emitWarning', () => {
+  const orig = process.emitWarning;
+  const forwarded = [];
+  process.emitWarning = (...args) => forwarded.push(args);
+  try {
+    const FakeDb = class {};
+    const loaded = loadNodeSqliteQuietly(() => {
+      process.emitWarning('SQLite is an experimental feature and might change at any time', 'ExperimentalWarning');
+      process.emitWarning('Other warning should pass through', 'DeprecationWarning');
+      return { DatabaseSync: FakeDb };
+    });
+    assert.equal(loaded, FakeDb);
+    assert.equal(forwarded.length, 1);
+    assert.equal(forwarded[0][0], 'Other warning should pass through');
+
+    // Throwing loader returns null and still restores emitWarning
+    const failed = loadNodeSqliteQuietly(() => {
+      throw new Error('module not found');
+    });
+    assert.equal(failed, null);
+  } finally {
+    process.emitWarning = orig;
+  }
+  assert.equal(process.emitWarning, orig);
+});
+
+test('readConversationWorkspaceUris reads SQLite workspace_uris, caches across ticks, invalidates on DB update, and getAddedDirs filters deleted dirs', () => {
+  const DatabaseSync = loadNodeSqliteQuietly();
+  if (!DatabaseSync) {
+    return; // Skip cleanly on Node <22.5 where node:sqlite is unavailable
+  }
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hud-sqlite-ws-'));
+  const dataDir = path.join(tmpDir, 'data');
+  const dirPrimary = path.join(tmpDir, 'primary');
+  const dirKeep = path.join(tmpDir, 'keep');
+  const dirExtra = path.join(tmpDir, 'extra');
+  const dirDeleted = path.join(tmpDir, 'removed-wt');
+  const prevDataDir = process.env.AGY_HUD_DATA_DIR;
+
+  try {
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.mkdirSync(dirPrimary, { recursive: true });
+    fs.mkdirSync(dirKeep, { recursive: true });
+    fs.mkdirSync(dirExtra, { recursive: true });
+    process.env.AGY_HUD_DATA_DIR = dataDir;
+
+    const dbPath = path.join(dataDir, 'conversation_summaries.db');
+    const db = new DatabaseSync(dbPath);
+    db.exec('CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, workspace_uris TEXT)');
+    const toFileUri = (p) => `file://${process.platform === 'win32' ? '/' : ''}${p.replace(/\\/g, '/')}`;
+    db.prepare('INSERT INTO conversation_summaries (conversation_id, workspace_uris) VALUES (?, ?)').run(
+      'conv-sql-1',
+      JSON.stringify([toFileUri(dirPrimary), toFileUri(dirKeep), toFileUri(dirDeleted)])
+    );
+    db.close();
+
+    // First call reads SQLite and populates cache
+    let openCalls = 0;
+    const CountingDb = class extends DatabaseSync {
+      constructor(...args) {
+        openCalls += 1;
+        super(...args);
+      }
+    };
+    const uris1 = readConversationWorkspaceUris('conv-sql-1', { DatabaseSync: CountingDb });
+    assert.equal(openCalls, 1);
+    assert.equal(uris1.length, 3);
+
+    // Second call with unchanged DB hits disk cache without opening SQLite
+    const uris2 = readConversationWorkspaceUris('conv-sql-1', { DatabaseSync: CountingDb });
+    assert.equal(openCalls, 1);
+    assert.deepEqual(uris2, uris1);
+
+    // getAddedDirs filters out deleted worktrees from SQLite workspace_uris
+    assert.deepEqual(
+      getAddedDirs(dirPrimary, { session_id: 'conv-sql-1' }),
+      [path.resolve(dirKeep)]
+    );
+
+    // Updating the DB invalidates cache and picks up the new workspace URI
+    const db2 = new DatabaseSync(dbPath);
+    db2.prepare('UPDATE conversation_summaries SET workspace_uris = ? WHERE conversation_id = ?').run(
+      JSON.stringify([toFileUri(dirPrimary), toFileUri(dirKeep), toFileUri(dirExtra)]),
+      'conv-sql-1'
+    );
+    db2.close();
+    const bump = new Date(Date.now() + 2000);
+    fs.utimesSync(dbPath, bump, bump);
+
+    const uris3 = readConversationWorkspaceUris('conv-sql-1', { DatabaseSync: CountingDb });
+    assert.equal(openCalls, 2);
+    assert.equal(uris3.length, 3);
+    assert.deepEqual(
+      getAddedDirs(dirPrimary, { conversation_id: 'conv-sql-1' }),
+      [path.resolve(dirKeep), path.resolve(dirExtra)]
+    );
+  } finally {
+    if (prevDataDir === undefined) delete process.env.AGY_HUD_DATA_DIR;
+    else process.env.AGY_HUD_DATA_DIR = prevDataDir;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('readGitBranchFast resolves standard .git dirs, deep subdirs (>4 levels), worktrees, SHA-1 & SHA-256 detached HEADs, and ignores ambient GIT_DIR', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hud-fast-branch-'));
+  const prevGitDir = process.env.GIT_DIR;
+  try {
+    const stdRepo = path.join(tmpDir, 'std');
+    const deepSubdir = path.join(stdRepo, 'a', 'b', 'c', 'd', 'e', 'f');
+    fs.mkdirSync(path.join(stdRepo, '.git'), { recursive: true });
+    fs.mkdirSync(deepSubdir, { recursive: true });
+    fs.writeFileSync(path.join(stdRepo, '.git', 'HEAD'), 'ref: refs/heads/feature/multi-dir\n');
+    assert.equal(readGitBranchFast(stdRepo), 'feature/multi-dir');
+    assert.equal(readGitBranchFast(deepSubdir), 'feature/multi-dir');
+
+    // Worktree .git pointer file with 40-char SHA-1 detached HEAD
+    const wtGitDir = path.join(tmpDir, 'wt-gitdir');
+    fs.mkdirSync(wtGitDir, { recursive: true });
+    fs.writeFileSync(path.join(wtGitDir, 'HEAD'), '0123456789abcdef0123456789abcdef01234567\n');
+    const wtDir = path.join(tmpDir, 'wt');
+    fs.mkdirSync(wtDir, { recursive: true });
+    fs.writeFileSync(path.join(wtDir, '.git'), `gitdir: ${wtGitDir}\n`);
+    assert.equal(readGitBranchFast(wtDir), '@0123456');
+
+    // 64-char SHA-256 Git repo detached HEAD
+    const sha256Repo = path.join(tmpDir, 'sha256');
+    fs.mkdirSync(path.join(sha256Repo, '.git'), { recursive: true });
+    fs.writeFileSync(
+      path.join(sha256Repo, '.git', 'HEAD'),
+      'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\n'
+    );
+    assert.equal(readGitBranchFast(sha256Repo), '@fedcba9');
+
+    // Ambient GIT_DIR must not hijack secondary workspace resolution
+    process.env.GIT_DIR = path.join(stdRepo, '.git');
+    assert.equal(readGitBranchFast(wtDir), '@0123456');
+
+    const nonGit = path.join(tmpDir, 'plain');
+    fs.mkdirSync(nonGit, { recursive: true });
+    assert.equal(readGitBranchFast(nonGit, 0), null);
+  } finally {
+    if (prevGitDir === undefined) delete process.env.GIT_DIR;
+    else process.env.GIT_DIR = prevGitDir;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('getSessionState short-circuits addedDirs when maxAddedDirs is 0 and caps branch probes to maxAddedDirs', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hud-state-added-cap-'));
+  try {
+    const primary = path.join(tmpDir, 'primary');
+    const extra1 = path.join(tmpDir, 'extra1');
+    const extra2 = path.join(tmpDir, 'extra2');
+    const extra3 = path.join(tmpDir, 'extra3');
+    for (const d of [primary, extra1, extra2, extra3]) {
+      fs.mkdirSync(path.join(d, '.git'), { recursive: true });
+      fs.writeFileSync(path.join(d, '.git', 'HEAD'), `ref: refs/heads/br-${path.basename(d)}\n`);
+    }
+
+    const agyData = {
+      workspace: { current_dir: primary, added_dirs: [extra1, extra2, extra3] },
+    };
+
+    const zeroState = await getSessionState(null, primary, {
+      skipUsername: true,
+      agyData,
+      config: { display: { showAddedDirs: true, maxAddedDirs: 0 } },
+    });
+    assert.deepEqual(zeroState.addedDirs, []);
+    assert.deepEqual(zeroState.addedDirBranches, {});
+
+    const cappedState = await getSessionState(null, primary, {
+      skipUsername: true,
+      agyData,
+      config: { display: { showAddedDirs: true, showAddedDirBranches: true, maxAddedDirs: 1 } },
+    });
+    assert.equal(cappedState.addedDirs.length, 3);
+    assert.deepEqual(cappedState.addedDirBranches, { [path.resolve(extra1)]: 'br-extra1' });
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 

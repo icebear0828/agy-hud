@@ -219,6 +219,9 @@ powershell -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.c
     "showGitBranch": true,
     "showGitStatus": true,
     "showCurrentDir": true,
+    "showAddedDirs": true,
+    "showAddedDirBranches": true,
+    "maxAddedDirs": 2,
     "showUsername": true,
     "username": "",
     "showQuotaBudget": true,
@@ -258,6 +261,9 @@ powershell -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.c
   - `showGitBranch`：是否显示当前 Git 分支。
   - `showGitStatus`：是否在分支旁显示工作区状态角标（`+` 已暂存、`*` 已修改、`?` 未跟踪、`↑N`/`↓N` 领先/落后提交数，默认 `true`）。
   - `showCurrentDir`：是否显示当前工作目录名。
+  - `showAddedDirs`：是否展示通过 `--add-dir` 或 `/add-dir` 追加的工作区目录（默认 `true`）。
+  - `showAddedDirBranches`：是否在追加目录后括号内展示其 Git 分支名（默认 `true`）。
+  - `maxAddedDirs`：行内最多展示的追加目录数量，超出部分折叠为 `+N`（默认 `2`）。
   - `showUsername`：是否在第一行显示活跃账号邮箱/用户名。
   - `username`：自定义显示名称以覆盖登录邮箱或系统用户名。
   - `showQuotaBudget`：是否展示 5h 与周配额池可用/总美元预算（`≈ 可用费用` / `≈ Budget`，默认开启 `true`，跨模型切换保持一致）。
