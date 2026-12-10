@@ -23,7 +23,7 @@ const {
   resolveLanguage,
 } = require('./renderer/lang.js');
 const { createQuotaRenderers } = require('./renderer/quota-render.js');
-const { pickCriticalWindow } = require('./quota/models.js');
+const { pickCriticalWindow, isValidResetTime } = require('./quota/models.js');
 const { getSessionCostUsd, formatUsd } = require('./cost.js');
 const { getCostTotals } = require('./daily-cost.js');
 const { getOutputSpeed } = require('./speed.js');
@@ -221,10 +221,10 @@ function renderHUD(state, agyData, config, quotaData, tierName, updateInfo) {
   }
   // Cost tracking & formatting
   let sevenDayResetAt = null;
-  if (quotaData?.providerQuota?.google?.weekly?.resetTime) {
+  if (isValidResetTime(quotaData?.providerQuota?.google?.weekly?.resetTime)) {
     sevenDayResetAt = quotaData.providerQuota.google.weekly.resetTime;
   } else if (Array.isArray(quotaData)) {
-    const weeklyQ = quotaData.find(q => q.windows?.weekly?.resetTime);
+    const weeklyQ = quotaData.find(q => isValidResetTime(q.windows?.weekly?.resetTime));
     if (weeklyQ) sevenDayResetAt = weeklyQ.windows.weekly.resetTime;
   }
 
@@ -454,10 +454,12 @@ function renderHUD(state, agyData, config, quotaData, tierName, updateInfo) {
     const pct = formatQuotaPercent(critical.remainingFraction);
     const pctColor = pct <= (1 - critThresh) * 100 ? red : pct <= (1 - warnThresh) * 100 ? yellow : green;
     let timeStr = '';
-    const resetTime = critical.resetTime || currentModelQuota.resetTime;
+    const resetTime = isValidResetTime(critical.resetTime)
+      ? critical.resetTime
+      : (isValidResetTime(currentModelQuota.resetTime) ? currentModelQuota.resetTime : null);
     if (resetTime) {
       const resetMs = new Date(resetTime).getTime();
-      if (Number.isFinite(resetMs)) {
+      if (Number.isFinite(resetMs) && resetMs > 0) {
         const secsLeft = Math.max(0, Math.round((resetMs - Date.now()) / 1000));
         const formatted = formatDuration(secsLeft);
         if (formatted) timeStr = ` ${gray}~${formatted}${reset}`;
@@ -524,7 +526,7 @@ function renderHUD(state, agyData, config, quotaData, tierName, updateInfo) {
       let timeStr = '';
       if (imgQ.resetTime) {
         const resetMs = new Date(imgQ.resetTime).getTime();
-        if (Number.isFinite(resetMs)) {
+        if (Number.isFinite(resetMs) && resetMs > 0) {
           const secsLeft = Math.max(0, Math.round((resetMs - Date.now()) / 1000));
           const formatted = formatDuration(secsLeft);
           if (secsLeft > 0 && formatted) timeStr = ` ${gray}~${formatted}${reset}`;

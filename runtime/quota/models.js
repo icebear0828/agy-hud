@@ -82,6 +82,16 @@ function classifyQuotaWindow(resetTime, now = Date.now()) {
 }
 
 /**
+ * True when resetTime parses to a positive epoch timestamp (excludes unset
+ * Go/Protobuf zero-epoch timestamps such as 1970-01-01 or 0001-01-01).
+ */
+function isValidResetTime(resetTime) {
+  if (!resetTime) return false;
+  const t = new Date(resetTime).getTime();
+  return Number.isFinite(t) && t > 0;
+}
+
+/**
  * True when a window observation's resetTime has already elapsed — the
  * observation is stale and refers to a window cycle that has rolled over.
  */
@@ -115,7 +125,11 @@ function normalizeQuotaModels(models, interestingModelIds = FALLBACK_AGENT_MODEL
     const m = models[id];
     if (!m || !m.quotaInfo) continue;
     const qi = m.quotaInfo;
-    const resetTime = qi.resetTime || null;
+    const rawResetTime = qi.resetTime || null;
+    const parsedResetMs = rawResetTime ? new Date(rawResetTime).getTime() : Number.NaN;
+    const resetTime = (rawResetTime && !(Number.isFinite(parsedResetMs) && parsedResetMs <= 0))
+      ? rawResetTime
+      : null;
     const remainingFraction = normalizeRemainingFraction(qi.remainingFraction, !!resetTime);
     const window = classifyQuotaWindow(resetTime, now);
     const observation = resetTime
@@ -210,6 +224,7 @@ module.exports = {
   normalizeRemainingFraction,
   normalizeQuotaModels,
   classifyQuotaWindow,
+  isValidResetTime,
   isObservationExpired,
   pruneExpiredWindows,
   mergeQuotaWindows,

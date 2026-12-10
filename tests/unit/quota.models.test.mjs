@@ -4,6 +4,7 @@ import { quotaModule } from './_helpers/quota-test-utils.mjs';
 import modelsModule from '../../runtime/quota/models.js';
 
 const {
+  isValidResetTime,
   isObservationExpired,
   pruneExpiredWindows,
 } = modelsModule;
@@ -374,6 +375,35 @@ describe('quota / models', () => {
       const picked = pickCriticalWindow({ fiveHour: unixZero, weekly: goZero }, now);
       assert.ok(picked);
       assert.equal(picked.remainingFraction, 1);
+    });
+
+    test('isValidResetTime rejects zero-epoch and invalid timestamps and normalizeQuotaModels treats zero-epoch as idle', () => {
+      assert.equal(isValidResetTime('2026-05-20T20:00:00Z'), true);
+      assert.equal(isValidResetTime('1970-01-01T00:00:00Z'), false);
+      assert.equal(isValidResetTime('0001-01-01T00:00:00Z'), false);
+      assert.equal(isValidResetTime(null), false);
+      assert.equal(isValidResetTime(''), false);
+      assert.equal(isValidResetTime('not-a-date'), false);
+
+      const now = Date.parse('2026-05-20T20:00:00Z');
+      const normalized = normalizeQuotaModels(
+        {
+          'idle-zero': {
+            displayName: 'Idle Zero',
+            quotaInfo: { resetTime: '1970-01-01T00:00:00Z' },
+          },
+          'idle-go-zero': {
+            displayName: 'Idle Go Zero',
+            quotaInfo: { remainingFraction: 1, resetTime: '0001-01-01T00:00:00Z' },
+          },
+        },
+        ['idle-zero', 'idle-go-zero'],
+        now
+      );
+      assert.equal(normalized[0].remainingFraction, 1, 'unset remainingFraction with zero-epoch resetTime must be treated as idle (1), not depleted (0)');
+      assert.equal(normalized[0].resetTime, null);
+      assert.equal(normalized[1].remainingFraction, 1);
+      assert.equal(normalized[1].resetTime, null);
     });
   });
 });

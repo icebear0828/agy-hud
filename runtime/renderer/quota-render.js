@@ -12,7 +12,7 @@ const {
   formatDuration,
   formatQuotaPercent,
 } = require('./format.js');
-const { pickCriticalWindow, classifyQuotaWindow, isObservationExpired } = require('../quota/models.js');
+const { pickCriticalWindow, classifyQuotaWindow, isValidResetTime, isObservationExpired } = require('../quota/models.js');
 const { formatUsd } = require('../cost.js');
 
 const ANSI_STRIP_RE = /\x1b\[[0-?]*[ -/]*[@-~]/g;
@@ -275,10 +275,12 @@ function createQuotaRenderers(ctx) {
     const coloredPct = `${pctColor}${pctStr}${reset}`;
 
     let rawTime = '';
-    const resetTime = critical.resetTime || q.resetTime;
+    const resetTime = isValidResetTime(critical.resetTime)
+      ? critical.resetTime
+      : (isValidResetTime(q.resetTime) ? q.resetTime : null);
     if (resetTime) {
       const resetMs = new Date(resetTime).getTime();
-      if (Number.isFinite(resetMs)) {
+      if (Number.isFinite(resetMs) && resetMs > 0) {
         const secsLeft = Math.max(0, Math.round((resetMs - now) / 1000));
         const formatted = formatDuration(secsLeft);
         if (formatted) rawTime = `~${formatted}`;
@@ -354,10 +356,12 @@ function createQuotaRenderers(ctx) {
     // while preserving non-expired model resetTime when summary omits resetTime.
     const applyAuthWindow = (currentWin, authWin) => {
       if (!authWin || isObservationExpired(authWin, now)) return currentWin;
-      if (!authWin.resetTime && currentWin?.resetTime && !isObservationExpired(currentWin, now)) {
+      const hasAuthReset = isValidResetTime(authWin.resetTime);
+      const hasCurrentReset = isValidResetTime(currentWin?.resetTime) && !isObservationExpired(currentWin, now);
+      if (!hasAuthReset && hasCurrentReset) {
         return { ...authWin, resetTime: currentWin.resetTime };
       }
-      return authWin;
+      return hasAuthReset ? authWin : { ...authWin, resetTime: null };
     };
     const pq = data?.providerQuota;
     if (pq && typeof pq === 'object') {
@@ -387,7 +391,7 @@ function createQuotaRenderers(ctx) {
       let rawTime = '';
       if (targetWin.resetTime) {
         const resetMs = new Date(targetWin.resetTime).getTime();
-        if (Number.isFinite(resetMs)) {
+        if (Number.isFinite(resetMs) && resetMs > 0) {
           const secsLeft = Math.max(0, Math.round((resetMs - now) / 1000));
           const formatted = formatDuration(secsLeft);
           if (formatted) rawTime = `~${formatted}`;
