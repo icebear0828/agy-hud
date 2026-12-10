@@ -1075,4 +1075,61 @@ describe('renderer / quota lines', () => {
       assert.match(compactClean, /Quota: 49% ~4d0h \(~\$362\.25\/\$732\.44 · ~1\.2B\/2\.4B\)/);
     });
   });
+
+  describe('zero-epoch resetTime rendering', () => {
+    const strip = (s) => s.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
+
+    test('does not render ~now for zero-epoch resetTime in table, models, or compact modes and preserves valid fallback resetTime', () => {
+      const futureReset = new Date(Date.now() + 3 * 60 * 60 * 1000).toISOString();
+      const quotaData = [
+        {
+          id: 'gemini-3.5-flash-low',
+          displayName: 'Gemini 3.5 Flash (Medium)',
+          modelProvider: 'MODEL_PROVIDER_GOOGLE',
+          remainingFraction: 1,
+          resetTime: '1970-01-01T00:00:00Z',
+          windows: {
+            fiveHour: { remainingFraction: 0.85, resetTime: futureReset, observedAt: Date.now() },
+            weekly: { remainingFraction: 1, resetTime: '0001-01-01T00:00:00Z', observedAt: Date.now() },
+          },
+        },
+        {
+          id: 'claude-sonnet-4-6',
+          displayName: 'Claude Sonnet 4.6 (Thinking)',
+          modelProvider: 'MODEL_PROVIDER_ANTHROPIC',
+          remainingFraction: 1,
+          resetTime: '1970-01-01T00:00:00Z',
+          windows: {
+            fiveHour: { remainingFraction: 1, resetTime: '1970-01-01T00:00:00Z', observedAt: Date.now() },
+            weekly: { remainingFraction: 1, resetTime: '0001-01-01T00:00:00Z', observedAt: Date.now() },
+          },
+        },
+      ];
+      quotaData.providerQuota = {
+        google: {
+          fiveHour: { remainingFraction: 0.85, resetTime: '1970-01-01T00:00:00Z' },
+          weekly: { remainingFraction: 1, resetTime: '0001-01-01T00:00:00Z' },
+        },
+        claude: {
+          fiveHour: { remainingFraction: 1, resetTime: '1970-01-01T00:00:00Z' },
+          weekly: { remainingFraction: 1, resetTime: '0001-01-01T00:00:00Z' },
+        },
+      };
+      const state = { steps: 1, branch: 'main', quotaCapacity: null };
+      const agyData = {
+        model: { id: 'claude-sonnet-4-6', display_name: 'Claude Sonnet 4.6 (Thinking)' },
+        context_window: { total_input_tokens: 1000, total_output_tokens: 500, used_percentage: 5, context_window_size: 1000000 },
+      };
+
+      const tableOut = strip(renderHUD(state, agyData, { language: 'en', display: { quotaStyle: 'table', unicode: false } }, quotaData));
+      assert.doesNotMatch(tableOut, /~now/, 'table mode must not render ~now for zero-epoch resetTime');
+      assert.match(tableOut, /Google 5h.*85%.*~[23]h/, 'table mode must preserve valid model resetTime when summary carries zero-epoch resetTime');
+
+      const modelsOut = strip(renderHUD(state, agyData, { language: 'en', display: { quotaStyle: 'models', unicode: false } }, quotaData));
+      assert.doesNotMatch(modelsOut, /~now/, 'models mode must not render ~now for zero-epoch resetTime');
+
+      const compactOut = strip(renderHUD(state, agyData, { language: 'en', display: { quotaStyle: 'compact', unicode: false } }, quotaData));
+      assert.doesNotMatch(compactOut, /~now/, 'compact mode must not render ~now for zero-epoch resetTime');
+    });
+  });
 });

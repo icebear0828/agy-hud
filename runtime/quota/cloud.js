@@ -7,6 +7,7 @@ const {
   discoverAgentModelIds,
   resolveDeprecatedIds,
   normalizeQuotaModels,
+  isValidResetTime,
   isObservationExpired,
   createUnavailableQuotaResult,
 } = require('./models.js');
@@ -244,22 +245,28 @@ function enrichModelsWithQuotaSummary(models, summary, now = Date.now()) {
     if (!providerSummary) return m;
     const windows = { ...(m.windows || {}) };
     if (providerSummary.weekly) {
-      const prevReset = windows.weekly && !isObservationExpired(windows.weekly, now)
+      const prevReset = windows.weekly && isValidResetTime(windows.weekly.resetTime) && !isObservationExpired(windows.weekly, now)
         ? windows.weekly.resetTime
+        : null;
+      const summaryReset = isValidResetTime(providerSummary.weekly.resetTime)
+        ? providerSummary.weekly.resetTime
         : null;
       windows.weekly = {
         remainingFraction: providerSummary.weekly.remainingFraction,
-        resetTime: providerSummary.weekly.resetTime || prevReset || null,
+        resetTime: summaryReset || prevReset || null,
         observedAt: now,
       };
     }
     if (providerSummary.fiveHour) {
-      const prevReset = windows.fiveHour && !isObservationExpired(windows.fiveHour, now)
+      const prevReset = windows.fiveHour && isValidResetTime(windows.fiveHour.resetTime) && !isObservationExpired(windows.fiveHour, now)
         ? windows.fiveHour.resetTime
+        : null;
+      const summaryReset = isValidResetTime(providerSummary.fiveHour.resetTime)
+        ? providerSummary.fiveHour.resetTime
         : null;
       windows.fiveHour = {
         remainingFraction: providerSummary.fiveHour.remainingFraction,
-        resetTime: providerSummary.fiveHour.resetTime || prevReset || null,
+        resetTime: summaryReset || prevReset || null,
         observedAt: now,
       };
     }
