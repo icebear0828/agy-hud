@@ -14,7 +14,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const projectRoot = path.resolve(__dirname, '..', '..');
 
-const { resolveVerifiedAccountKey, downloadToFile } = require('../../runtime/bin/agy-hud.js');
+const { resolveConversationId, resolveVerifiedAccountKey, downloadToFile } = require('../../runtime/bin/agy-hud.js');
 
 function runHud(stdinText, envOverrides, cwd = projectRoot) {
   return new Promise((resolve, reject) => {
@@ -226,6 +226,69 @@ test('CLI persists stdin providerQuota to cache so subsequent quota-less renders
     const clean2 = res2.stdout.replace(/\x1b\[[0-9;]*m/g, '');
     assert.match(clean2, /Google week\s+\[[#-]+\]\s+53%/, 'persisted Google weekly 53% must survive quota-less stdin render');
     assert.doesNotMatch(clean2, /Google week\s+\[[#-]+\]\s+100%/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('resolveConversationId prefers conversation_id, falls back to session_id, and CLI loads brain transcript & added dirs via session_id', async () => {
+  assert.equal(resolveConversationId({ conversation_id: ' conv-1 ', session_id: 'sess-1' }), 'conv-1');
+  assert.equal(resolveConversationId({ conversation_id: '   ', session_id: ' sess-2 ' }), 'sess-2');
+  assert.equal(resolveConversationId({ session_id: 'sess-3' }), 'sess-3');
+  assert.equal(resolveConversationId({}), '');
+  assert.equal(resolveConversationId(null), '');
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hud-session-fallback-'));
+  try {
+    const dataDir = path.join(tmp, 'data');
+    const primary = path.join(tmp, 'primary');
+    const secondary = path.join(tmp, 'secondary');
+    const sessionId = 'sess-fallback-42';
+    const transcriptDir = path.join(dataDir, 'brain', sessionId, '.system_generated', 'logs');
+
+    fs.mkdirSync(transcriptDir, { recursive: true });
+    fs.mkdirSync(primary, { recursive: true });
+    fs.mkdirSync(path.join(secondary, '.git'), { recursive: true });
+    fs.writeFileSync(path.join(secondary, '.git', 'HEAD'), 'ref: refs/heads/dev\n');
+
+    fs.writeFileSync(path.join(transcriptDir, 'transcript.jsonl'), [
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-3.5-flash',
+        input_tokens: 12000,
+        output_tokens: 3000,
+      }),
+      '',
+    ].join('\n'));
+
+    fs.writeFileSync(path.join(dataDir, 'history.jsonl'), [
+      JSON.stringify({
+        display: `/add-dir ${secondary}`,
+        conversationId: sessionId,
+        type: 'slash_command',
+        workspace: primary,
+      }),
+      '',
+    ].join('\n'));
+
+    const res = await runHud(JSON.stringify({
+      session_id: sessionId,
+      workspace: { current_dir: primary },
+      model: { id: 'gemini-3.5-flash', display_name: 'Gemini 3.5 Flash (High)' },
+      context_window: { total_input_tokens: 1000, total_output_tokens: 200, used_percentage: 5, context_window_size: 1000000 },
+    }), {
+      AGY_HUD_DATA_DIR: dataDir,
+      HOME: tmp,
+      USERPROFILE: tmp,
+    }, primary);
+
+    assert.equal(res.code, 0);
+    assert.equal(res.stderr, '');
+    const clean = res.stdout.replace(/\x1b\[[0-9;]*m/g, '');
+    assert.match(clean, /primary \+secondary\(dev\)/);
+    // Cumulative transcript tokens (12k + 3k = 15k) prove brain/<session_id>/.../transcript.jsonl was resolved
+    assert.match(clean, /Tokens 15k/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

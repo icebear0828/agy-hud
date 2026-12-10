@@ -363,6 +363,62 @@ describe('renderer / current directory', () => {
     assert.doesNotMatch(output, /\x07/);
     assert.doesNotMatch(output, /\x1b\[5m/);
   });
+
+  test('renders added workspace directories with branches, duplicate disambiguation, default maxAddedDirs=2, overflow cap, and sanitization', () => {
+    const state = {
+      steps: 1,
+      branch: 'main',
+      currentDir: 'api',
+      cwd: '/work/service-a/api',
+      addedDirs: [
+        '/work/service-b/api',
+        '/work/web',
+        '/work/shared',
+        '/work/extra',
+      ],
+      addedDirBranches: {
+        '/work/service-b/api': 'feat/v2',
+        '/work/web': 'main\x1b]52;c;bad\x07',
+      },
+    };
+    const agyData = {
+      context_window: { total_input_tokens: 0, total_output_tokens: 0, used_percentage: 0 },
+    };
+
+    // Default maxAddedDirs is 2
+    const defaultOutput = renderHUD(state, agyData, {
+      display: {
+        showCurrentDir: true,
+        showAddedDirs: true,
+        showAddedDirBranches: true,
+        unicode: false,
+      },
+    });
+    const plain = defaultOutput.replace(/\x1b\[[0-9;]*m/g, '');
+    assert.match(plain, /api \+service-b\/api\(feat\/v2\) \+web\(main\) \+2/);
+    assert.doesNotMatch(defaultOutput, /\x1b\]52/);
+    assert.doesNotMatch(defaultOutput, /\x07/);
+
+    const noBranch = renderHUD(state, agyData, {
+      display: {
+        showAddedDirs: true,
+        showAddedDirBranches: false,
+        maxAddedDirs: 3,
+        unicode: false,
+      },
+    }).replace(/\x1b\[[0-9;]*m/g, '');
+    assert.match(noBranch, /\+service-b\/api \+web \+shared \+1/);
+    assert.doesNotMatch(noBranch, /\(feat\/v2\)/);
+
+    const hidden = renderHUD(state, agyData, {
+      display: {
+        showAddedDirs: false,
+        unicode: false,
+      },
+    }).replace(/\x1b\[[0-9;]*m/g, '');
+    assert.doesNotMatch(hidden, /service-b\/api/);
+    assert.doesNotMatch(hidden, /\+web/);
+  });
 });
 
 describe('renderer / username', () => {

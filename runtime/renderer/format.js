@@ -1,5 +1,7 @@
 'use strict';
 
+const path = require('path');
+
 const ANSI_COLORS = {
   gray: '\x1b[90m',
   blue: '\x1b[34m',
@@ -298,6 +300,106 @@ function formatGitStatusSuffix(gitStatus, { showGitStatus = true, unicode = true
   return flags + (ab.length > 0 ? ` ${ab.join('')}` : '');
 }
 
+/**
+ * Format additional workspace entries for inline display, disambiguating
+ * duplicate basenames with their parent directory name (`parent/base`).
+ *
+ * @param {string|null|undefined} primaryCwd
+ * @param {string|null|undefined} currentDirName
+ * @param {string[]|null|undefined} addedDirs
+ * @param {Object<string, string>|null} [addedDirBranches=null]
+ * @returns {Array<{ dir: string, label: string, branch: string|null }>}
+ */
+function formatAddedDirEntries(primaryCwd, currentDirName, addedDirs, addedDirBranches = null) {
+  if (!Array.isArray(addedDirs) || addedDirs.length === 0) return [];
+  const counts = new Map();
+  const primaryBase = currentDirName || (primaryCwd ? path.basename(primaryCwd) : '');
+  if (primaryBase) counts.set(primaryBase, 1);
+
+  const normalized = addedDirs.filter(d => typeof d === 'string' && d.trim());
+  for (const dir of normalized) {
+    const base = path.basename(dir) || dir;
+    counts.set(base, (counts.get(base) || 0) + 1);
+  }
+
+  return normalized.map(dir => {
+    const base = path.basename(dir) || dir;
+    let label = base;
+    if ((counts.get(base) || 0) > 1) {
+      const parent = path.basename(path.dirname(dir));
+      if (parent) label = `${parent}/${base}`;
+    }
+    const branch = addedDirBranches && typeof addedDirBranches[dir] === 'string'
+      ? addedDirBranches[dir]
+      : null;
+    return { dir, label, branch };
+  });
+}
+
+function normalizeMaxAddedDirs(value, fallback = 2) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+    ? Math.floor(value)
+    : fallback;
+}
+
+/**
+ * Build individual formatted additional workspace badge strings (`+dir(branch)` + optional `+N`)
+ * with tight truncation caps and terminal escape sanitization.
+ *
+ * @param {Array<{ dir?: string, label: string, branch?: string|null }>} entries
+ * @param {{ maxAddedDirs?: number, maxLabelLen?: number, maxBranchLen?: number, ellipsis?: string, colors?: Object }} [options]
+ * @returns {string[]}
+ */
+function formatAddedDirBadges(entries, {
+  maxAddedDirs = 2,
+  maxLabelLen = 24,
+  maxBranchLen = 18,
+  ellipsis = '…',
+  colors = {},
+} = {}) {
+  if (!Array.isArray(entries) || entries.length === 0) return [];
+  const limit = normalizeMaxAddedDirs(maxAddedDirs, 2);
+  if (limit === 0) return [];
+
+  const palette = colors && typeof colors === 'object' ? colors : {};
+  const green = palette.green ?? palette.primary ?? ANSI_COLORS.green;
+  const blue = palette.blue ?? ANSI_COLORS.blue;
+  const gray = palette.gray ?? palette.secondary ?? ANSI_COLORS.gray;
+  const reset = palette.reset ?? '\x1b[0m';
+
+  const rendered = [];
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object') continue;
+    const cleanLabel = sanitizeTerminalText(entry.label || '', 80).trim();
+    if (!cleanLabel) continue;
+    const safeLabel = truncateText(cleanLabel, maxLabelLen, ellipsis);
+    const cleanBranch = entry.branch ? sanitizeTerminalText(entry.branch, 80).trim() : '';
+    const safeBranch = cleanBranch
+      ? `${gray}(${truncateText(cleanBranch, maxBranchLen, ellipsis)})${reset}`
+      : '';
+    rendered.push(`${green}+${blue}${safeLabel}${reset}${safeBranch}`);
+  }
+  if (rendered.length === 0) return [];
+
+  const visible = rendered.slice(0, limit);
+  if (rendered.length > limit) {
+    visible.push(`${gray}+${rendered.length - limit}${reset}`);
+  }
+  return visible;
+}
+
+/**
+ * Render formatted additional workspace entries inline (`+dir(branch) +N`)
+ * with tight truncation caps and terminal escape sanitization.
+ *
+ * @param {Array<{ dir?: string, label: string, branch?: string|null }>} entries
+ * @param {{ maxAddedDirs?: number, maxLabelLen?: number, maxBranchLen?: number, ellipsis?: string, colors?: Object }} [options]
+ * @returns {string}
+ */
+function formatAddedDirsInline(entries, options = {}) {
+  return formatAddedDirBadges(entries, options).join(' ');
+}
+
 module.exports = {
   ANSI_COLORS,
   DEFAULT_THRESHOLDS,
@@ -311,6 +413,10 @@ module.exports = {
   formatPlanLabel,
   truncateText,
   formatGitStatusSuffix,
+  normalizeMaxAddedDirs,
+  formatAddedDirEntries,
+  formatAddedDirBadges,
+  formatAddedDirsInline,
   normalizeModelMatchValue,
   modelNamesMatch,
   modelIncludesCacheInInput,

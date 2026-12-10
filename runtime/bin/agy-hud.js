@@ -4,7 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const { spawn } = require('child_process');
-const { getSessionState, parseAgyInput, parseAgyQuota } = require('../parser.js');
+const { getSessionState, parseAgyInput, parseAgyQuota, resolveConversationId } = require('../parser.js');
 const { renderHUD } = require('../renderer.js');
 const { loadConfig } = require('../config.js');
 const {
@@ -163,9 +163,7 @@ async function main() {
     let transcriptPath = (typeof agyData?.transcript_path === 'string' && agyData.transcript_path.trim())
       ? agyData.transcript_path.trim()
       : null;
-    const conversationId = typeof agyData?.conversation_id === 'string'
-      ? agyData.conversation_id.trim()
-      : '';
+    const conversationId = resolveConversationId(agyData);
     if ((!transcriptPath || !fs.existsSync(transcriptPath)) && conversationId) {
       const candidate = resolveAntigravityPath(path.join(
         'brain',
@@ -261,6 +259,7 @@ if (require.main === module) {
 }
 
 module.exports = {
+  resolveConversationId,
   resolveVerifiedAccountKey,
   downloadToFile,
   maybeCheckUpdates,

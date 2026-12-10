@@ -14,6 +14,9 @@ const {
   calculateTurnCacheMetrics,
   formatTurnCacheBadge,
   formatGitStatusSuffix,
+  normalizeMaxAddedDirs,
+  formatAddedDirEntries,
+  formatAddedDirsInline,
   sanitizeTerminalText,
   formatTokens,
   formatDuration,
@@ -66,6 +69,9 @@ function renderHUD(state, agyData, config, quotaData, tierName, updateInfo) {
   const showTokenBar = display.showTokenBar !== false;
   const showBreadcrumbs = display.showBreadcrumbs !== false;
   const showCurrentDir = display.showCurrentDir !== false;
+  const showAddedDirs = display.showAddedDirs !== false;
+  const showAddedDirBranches = display.showAddedDirBranches !== false;
+  const maxAddedDirs = normalizeMaxAddedDirs(display.maxAddedDirs, 2);
   const showUsername = display.showUsername === true;
   const showTurnCacheHitRate = display.showTurnCacheHitRate === true;
   const showImageQuota = display.showImageQuota === true;
@@ -222,8 +228,22 @@ function renderHUD(state, agyData, config, quotaData, tierName, updateInfo) {
   ];
   if (showGitBranch && branchName) line1Parts.unshift(branchName);
   const currentDir = sanitizeTerminalText(state.currentDir || '', 80);
+  const addedEntries = showAddedDirs && maxAddedDirs > 0
+    ? formatAddedDirEntries(state.cwd, state.currentDir, state.addedDirs, showAddedDirBranches ? state.addedDirBranches : null)
+    : [];
+  const addedInline = quotaStyle !== 'adaptive'
+    ? formatAddedDirsInline(addedEntries, {
+        maxAddedDirs,
+        maxLabelLen: 24,
+        maxBranchLen: 18,
+        ellipsis: glyph.ellipsis,
+        colors: { green, blue, gray, reset },
+      })
+    : '';
   if (showCurrentDir && currentDir) {
-    line1Parts.unshift(`${blue}${currentDir}${reset}`);
+    line1Parts.unshift(`${blue}${currentDir}${reset}${addedInline ? ` ${addedInline}` : ''}`);
+  } else if (addedInline) {
+    line1Parts.unshift(addedInline);
   }
   const username = sanitizeTerminalText(display.username || state.username || '', 80);
   if (showUsername && username) {
@@ -389,7 +409,8 @@ function renderHUD(state, agyData, config, quotaData, tierName, updateInfo) {
       thresholds: { warnThresh, critThresh },
       glyph, nameWidth, divider, createProgressBar, truncateAndPad,
       flags: {
-        showGitBranch, showGitStatus, showTokenBar, showBreadcrumbs, showCurrentDir, showUsername,
+        showGitBranch, showGitStatus, showTokenBar, showBreadcrumbs, showCurrentDir,
+        showAddedDirs, showAddedDirBranches, showUsername,
         showTurnCacheHitRate, showImageQuota, showQuotaCapacity, showQuotaBudget,
         showCost, showDailyCost, showWeeklyCost, showSpeed,
         showModeBadges: display.showModeBadges !== false,
@@ -397,7 +418,7 @@ function renderHUD(state, agyData, config, quotaData, tierName, updateInfo) {
         compactPlanName: display.compactPlanName !== false,
       },
       metrics: {
-        usage, totalInput, ctxPercent, plan, rawModelName, modelName, currentDir, username,
+        usage, totalInput, ctxPercent, plan, rawModelName, modelName, currentDir, addedEntries, maxAddedDirs, username,
         costTotals, sessionCost, outputSpeed, turnCacheMetrics, isCacheSmoothApplied,
         tokenTotal, detailParts, quotaCapacity,
       },

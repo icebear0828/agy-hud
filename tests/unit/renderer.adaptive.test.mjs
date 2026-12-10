@@ -825,4 +825,78 @@ describe('adaptive / feature parity & bug fixes', () => {
     ));
     assert.doesNotMatch(nullBranch, /git:\(|\+\*\?|↑2|unknown/);
   });
+
+  test('renders added workspace directories in adaptive mode across Unicode, ASCII, narrow widths, and toggle flags', () => {
+    const agyData = {
+      model: { display_name: 'Gemini 4 Neon (XHigh)' },
+      context_window: { total_input_tokens: 1000, total_output_tokens: 200, context_window_size: 1_000_000, used_percentage: 10 },
+    };
+    const state = {
+      steps: 1,
+      branch: 'main',
+      currentDir: 'api',
+      cwd: '/work/service-a/api',
+      addedDirs: ['/work/service-b/api', '/work/web', '/work/shared'],
+      addedDirBranches: {
+        '/work/service-b/api': 'feat/v2',
+        '/work/web': 'dev',
+      },
+    };
+
+    const uni = stripAnsi(renderHUD(state, agyData, {
+      language: 'en',
+      display: { quotaStyle: 'adaptive', maxWidth: 200, unicode: true, showQuotaBudget: false, showQuotaCapacity: false },
+    }, null, 'Pro'));
+    assert.match(uni, /api git:\(main\) │ \+service-b\/api\(feat\/v2\) \+web\(dev\) \+1/);
+
+    const asc = stripAnsi(renderHUD(state, agyData, {
+      language: 'en',
+      display: { quotaStyle: 'adaptive', maxWidth: 200, unicode: false, showQuotaBudget: false, showQuotaCapacity: false },
+    }, null, 'Pro'));
+    assert.match(asc, /api git:\(main\) \| \+service-b\/api\(feat\/v2\) \+web\(dev\) \+1/);
+    assert.doesNotMatch(asc, /[^\x00-\x7f]/);
+
+    // Narrow width (< 96 cols): tighter label (<=18) & branch (<=14) truncation and packs/wraps
+    // even when two long branched workspaces + overflow exceed maxWidth (74 cols > 64 cols)
+    const narrowState = {
+      steps: 1,
+      branch: 'main',
+      currentDir: 'primary-repo',
+      cwd: '/work/primary-repo',
+      addedDirs: [
+        '/work/very-long-secondary-workspace-name',
+        '/work/another-long-workspace-repo',
+        '/work/third-overflow-repo',
+      ],
+      addedDirBranches: {
+        '/work/very-long-secondary-workspace-name': 'feature/super-long-branch',
+        '/work/another-long-workspace-repo': 'release/another-long-branch',
+      },
+    };
+    const narrow = stripAnsi(renderHUD(narrowState, agyData, {
+      language: 'en',
+      display: { quotaStyle: 'adaptive', maxWidth: 64, unicode: false, showQuotaBudget: false, showQuotaCapacity: false },
+    }, null, 'Pro'));
+    assert.match(narrow, /\+very-long-secon\.\.\.\(feature\/sup\.\.\.\)/);
+    assert.match(narrow, /\+another-long-wo\.\.\.\(release\/ano\.\.\.\)/);
+    assert.match(narrow, /\+1/);
+    const narrowLines = narrow.split('\n');
+    assert.ok(narrowLines.length >= 4, 'narrow width should wrap branched added dirs across multiple rows');
+    for (const line of narrowLines) {
+      assert.ok(line.length <= 64, `wrapped row exceeded maxWidth 64: "${line}" (${line.length})`);
+    }
+
+    const noBranch = stripAnsi(renderHUD(state, agyData, {
+      language: 'en',
+      display: { quotaStyle: 'adaptive', maxWidth: 200, unicode: false, showAddedDirBranches: false, maxAddedDirs: 3, showQuotaBudget: false, showQuotaCapacity: false },
+    }, null, 'Pro'));
+    assert.match(noBranch, /api git:\(main\) \| \+service-b\/api \+web \+shared/);
+    assert.doesNotMatch(noBranch, /\(feat\/v2\)/);
+
+    const disabled = stripAnsi(renderHUD(state, agyData, {
+      language: 'en',
+      display: { quotaStyle: 'adaptive', maxWidth: 200, unicode: false, showAddedDirs: false, showQuotaBudget: false, showQuotaCapacity: false },
+    }, null, 'Pro'));
+    assert.doesNotMatch(disabled, /\+service-b\/api|\+web/);
+  });
 });

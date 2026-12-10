@@ -219,6 +219,9 @@ Run `node ~/.gemini/antigravity-cli/agy-hud-runtime/runtime/bin/agy-hud.js --con
     "showGitBranch": true,
     "showGitStatus": true,
     "showCurrentDir": true,
+    "showAddedDirs": true,
+    "showAddedDirBranches": true,
+    "maxAddedDirs": 2,
     "showUsername": true,
     "username": "",
     "showQuotaBudget": true,
@@ -257,6 +260,9 @@ Run `node ~/.gemini/antigravity-cli/agy-hud-runtime/runtime/bin/agy-hud.js --con
   - `showGitBranch`: Whether to display the current Git branch.
   - `showGitStatus`: Whether to display Git working-tree indicators (`+` staged, `*` modified, `?` untracked, `↑N`/`↓N` ahead/behind; default `true`).
   - `showCurrentDir`: Whether to display the base name of the current working directory.
+  - `showAddedDirs`: Whether to display additional workspaces added via `--add-dir` or `/add-dir` (default `true`).
+  - `showAddedDirBranches`: Whether to show each added workspace's Git branch in parentheses (default `true`).
+  - `maxAddedDirs`: Maximum number of added workspaces displayed inline before collapsing extras into `+N` (default `2`).
   - `showUsername`: Whether to display the active account email/username on line 1.
   - `username`: Custom label overriding the resolved active account email/username.
   - `showQuotaBudget`: Whether to display 5h & weekly available/total USD quota budget (`≈ Budget`, default `true`), invariant across model switches.

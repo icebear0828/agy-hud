@@ -16,6 +16,9 @@ const {
   formatQuotaPercent,
   formatTurnCacheBadge,
   formatGitStatusSuffix,
+  normalizeMaxAddedDirs,
+  formatAddedDirEntries,
+  formatAddedDirBadges,
 } = require('./format.js');
 const { resolveSafeExecutable } = require('../paths.js');
 const { isValidResetTime } = require('../quota/models.js');
@@ -196,6 +199,8 @@ function renderAdaptiveHUD(ctx) {
   const showTokenBar = flags.showTokenBar !== false;
   const showBreadcrumbs = flags.showBreadcrumbs !== false;
   const showCurrentDir = flags.showCurrentDir !== false;
+  const showAddedDirs = flags.showAddedDirs !== false;
+  const showAddedDirBranches = flags.showAddedDirBranches !== false;
   const showUsername = flags.showUsername === true;
   const showTurnCacheHitRate = flags.showTurnCacheHitRate === true;
   const showImageQuota = flags.showImageQuota === true;
@@ -217,6 +222,8 @@ function renderAdaptiveHUD(ctx) {
     rawModelName = 'Unknown Model',
     modelName = 'Unknown Model',
     currentDir = '',
+    addedEntries: precomputedAddedEntries,
+    maxAddedDirs = normalizeMaxAddedDirs(display.maxAddedDirs, 2),
     username = '',
     costTotals = null,
     sessionCost = null,
@@ -325,6 +332,19 @@ function renderAdaptiveHUD(ctx) {
     }
   }
 
+  const addedEntries = !showAddedDirs || maxAddedDirs <= 0
+    ? []
+    : (precomputedAddedEntries !== undefined
+      ? precomputedAddedEntries
+      : formatAddedDirEntries(state?.cwd, state?.currentDir, state?.addedDirs, showAddedDirBranches ? state?.addedDirBranches : null));
+  const addedBadges = formatAddedDirBadges(addedEntries, {
+    maxAddedDirs,
+    maxLabelLen: cols < 96 ? 18 : 24,
+    maxBranchLen: cols < 96 ? 14 : 18,
+    ellipsis: glyph.ellipsis,
+    colors: { green, blue, gray, reset },
+  });
+
   const wsParts = [];
   if (showCurrentDir && adaptiveDir) {
     wsParts.push(`${blue}${dirIcon}${adaptiveDir}${reset}`);
@@ -334,6 +354,23 @@ function renderAdaptiveHUD(ctx) {
   }
   if (wsParts.length > 0) {
     r1.push(wsParts.join(' '));
+  }
+  if (addedBadges.length > 0) {
+    // Pack added-dir badges into chunks fitting within `cols` so narrow terminals wrap cleanly.
+    let chunk = '';
+    let chunkW = 0;
+    for (const badge of addedBadges) {
+      const bw = visibleColumnWidth(badge);
+      if (chunk && chunkW + 1 + bw > cols) {
+        r1.push(chunk);
+        chunk = badge;
+        chunkW = bw;
+      } else {
+        chunk = chunk ? `${chunk} ${badge}` : badge;
+        chunkW = chunkW ? chunkW + 1 + bw : bw;
+      }
+    }
+    if (chunk) r1.push(chunk);
   }
 
   const displayPlan = formatPlanLabel(plan, compactPlanName);
