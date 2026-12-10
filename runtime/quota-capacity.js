@@ -13,9 +13,12 @@ const {
   simplifyModelName,
   modelIncludesCacheInInput,
 } = require('./renderer/format.js');
-const { scanBrainTranscriptSteps } = require('./parser.js');
+const {
+  scanBrainTranscriptSteps,
+  scanBrainTranscriptsIncremental,
+} = require('./parser.js');
 
-const LEDGER_VERSION = 3;
+const LEDGER_VERSION = 4;
 const MIN_DELTA_Q_5H = 0.02;
 const MIN_DELTA_Q_WEEKLY = 0.01;
 const MIN_OBSERVED_TOKENS = 1000;
@@ -23,6 +26,7 @@ const WRITE_THROTTLE_MS = 30_000;
 const SESSION_TTL_MS = 8 * 24 * 60 * 60 * 1000;
 const MAX_ACCOUNTS = 10;
 const MAX_SESSIONS_PER_ACCOUNT = 50;
+const MAX_BRAIN_FILES_PER_ACCOUNT = 500;
 const PRIOR_EMA_ALPHA = 0.4;
 const SHRINKAGE_THRESHOLD_DELTA_Q = 0.05;
 const UPWARD_JITTER_TOLERANCE = 0.02;
@@ -184,8 +188,13 @@ function getQuotaCapacityLedgerPath(rootDir = null) {
 function extractSessionTokens(agyData, state = null, modelNameOrId = null) {
   const model = modelNameOrId ?? agyData?.model?.id ?? agyData?.model?.display_name ?? '';
   if (state?.transcriptTotals && state.transcriptTotals.stepsWithUsage > 0) {
+    const src = state.transcriptTotals.own || state.transcriptTotals;
     const activeBucket = resolveQuotaBucket(model || agyData?.model);
-    const bt = (activeBucket && state.transcriptTotals.byBucket?.[activeBucket]) || state.transcriptTotals;
+    const byBucket = src.byBucket;
+    const hasBucketMap = isObject(byBucket) && Object.keys(byBucket).length > 0;
+    const bt = (activeBucket && hasBucketMap)
+      ? (byBucket[activeBucket] || { uncachedIn: 0, cacheRead: 0, cacheWrite: 0, out: 0, costUsd: 0 })
+      : src;
     const uncachedIn = Math.max(0, (Number(bt.uncachedIn) || 0) + (Number(bt.cacheWrite) || 0));
     const cache = Math.max(0, Number(bt.cacheRead) || 0);
     const out = Math.max(0, Number(bt.out) || 0);
@@ -459,12 +468,25 @@ function detectWindowRollover(prevWindow, newReading, windowType, now = Date.now
     return true;
   }
 
-  if (prevResetMs !== null && newResetMs !== null && (newResetMs - prevResetMs) > jitterMs) {
-    return true;
-  }
-
   const prevRem = prevWindow.lastRemaining;
   const currRem = newReading.remainingFraction;
+  const prevIsConsumed = Number.isFinite(prevRem) && prevRem < 1 - 1e-6;
+  const currIsFull = Number.isFinite(currRem) && currRem >= 1 - 1e-6;
+
+  if (prevResetMs !== null && newResetMs !== null) {
+    if ((newResetMs - prevResetMs) > jitterMs) {
+      // Reject transient synthetic `1.0 / far-future` readings while the active
+      // consumed window still has > jitterMs remaining before expiry.
+      if (prevIsConsumed && currIsFull && prevResetMs > now + jitterMs) {
+        return false;
+      }
+      return true;
+    }
+    // Same quota cycle (resetTime unchanged within jitter, or stale earlier resetTime):
+    // a higher remainingFraction comes from a stale terminal/cache, NOT a window rollover.
+    return false;
+  }
+
   if (Number.isFinite(prevRem) && Number.isFinite(currRem) && currRem > prevRem + UPWARD_JITTER_TOLERANCE) {
     return true;
   }
@@ -568,22 +590,44 @@ function pruneAccountAndSessions(ledger, now) {
   }
 
   for (const account of Object.values(ledger.accounts)) {
-    if (!isObject(account) || !isObject(account.sessions)) continue;
-    const entries = Object.entries(account.sessions);
-    for (const [sid, s] of entries) {
-      if (!isObject(s) || !isNonNegFinite(s.ts) || now - s.ts > SESSION_TTL_MS) {
-        delete account.sessions[sid];
-        pruned = true;
-      }
-    }
-    const remaining = Object.entries(account.sessions);
-    if (remaining.length > MAX_SESSIONS_PER_ACCOUNT) {
-      remaining.sort((a, b) => (b[1].ts || 0) - (a[1].ts || 0));
-      const keep = new Set(remaining.slice(0, MAX_SESSIONS_PER_ACCOUNT).map(([id]) => id));
-      for (const [sid] of remaining) {
-        if (!keep.has(sid)) {
+    if (!isObject(account)) continue;
+    if (isObject(account.sessions)) {
+      const entries = Object.entries(account.sessions);
+      for (const [sid, s] of entries) {
+        if (!isObject(s) || !isNonNegFinite(s.ts) || now - s.ts > SESSION_TTL_MS) {
           delete account.sessions[sid];
           pruned = true;
+        }
+      }
+      const remaining = Object.entries(account.sessions);
+      if (remaining.length > MAX_SESSIONS_PER_ACCOUNT) {
+        remaining.sort((a, b) => (b[1].ts || 0) - (a[1].ts || 0));
+        const keep = new Set(remaining.slice(0, MAX_SESSIONS_PER_ACCOUNT).map(([id]) => id));
+        for (const [sid] of remaining) {
+          if (!keep.has(sid)) {
+            delete account.sessions[sid];
+            pruned = true;
+          }
+        }
+      }
+    }
+    if (isObject(account.brainFiles)) {
+      const bfEntries = Object.entries(account.brainFiles);
+      for (const [cid, bf] of bfEntries) {
+        if (!isObject(bf) || !isNonNegFinite(bf.ts) || now - bf.ts > SESSION_TTL_MS) {
+          delete account.brainFiles[cid];
+          pruned = true;
+        }
+      }
+      const bfRemaining = Object.entries(account.brainFiles);
+      if (bfRemaining.length > MAX_BRAIN_FILES_PER_ACCOUNT) {
+        bfRemaining.sort((a, b) => (b[1].ts || 0) - (a[1].ts || 0));
+        const keep = new Set(bfRemaining.slice(0, MAX_BRAIN_FILES_PER_ACCOUNT).map(([id]) => id));
+        for (const [cid] of bfRemaining) {
+          if (!keep.has(cid)) {
+            delete account.brainFiles[cid];
+            pruned = true;
+          }
         }
       }
     }
@@ -602,6 +646,59 @@ function pruneAccountAndSessions(ledger, now) {
   }
 
   return pruned;
+}
+
+function summarizeBrainConv(conv) {
+  const buckets = {};
+  if (Array.isArray(conv?.steps)) {
+    for (const st of conv.steps) {
+      if (!st || !st.bucket) continue;
+      if (!buckets[st.bucket]) {
+        buckets[st.bucket] = { costUsd: 0, byModel: {} };
+      }
+      const b = buckets[st.bucket];
+      b.costUsd += isNonNegFinite(st.costUsd) ? st.costUsd : 0;
+      const mKey = resolveModelPricingKey(st.model || '');
+      const dIn = (isNonNegFinite(st.uncachedIn) ? st.uncachedIn : 0) + (isNonNegFinite(st.cacheWrite) ? st.cacheWrite : 0);
+      const dOut = isNonNegFinite(st.out) ? st.out : 0;
+      const dCache = isNonNegFinite(st.cacheRead) ? st.cacheRead : 0;
+      addModelCounts(b.byModel, mKey, dIn, dOut, dCache);
+    }
+  }
+  return {
+    mtimeMs: isNonNegFinite(conv?.mtimeMs) ? conv.mtimeMs : 0,
+    size: isNonNegFinite(conv?.size) ? conv.size : 0,
+    firstTs: isNonNegFinite(conv?.firstTs) ? conv.firstTs : (isNonNegFinite(conv?.lastTs) ? conv.lastTs : 0),
+    ts: isNonNegFinite(conv?.lastTs) ? conv.lastTs : 0,
+    buckets,
+  };
+}
+
+function aggregateBucketStepsSince(steps, bucketKey, minTs) {
+  let costUsd = 0;
+  let rawTokens = 0;
+  const byModel = {};
+  if (Array.isArray(steps)) {
+    for (const st of steps) {
+      if (!st || st.bucket !== bucketKey) continue;
+      if (minTs > 0 && (st.ts === null || st.ts === undefined || st.ts < minTs)) continue;
+      const c = isNonNegFinite(st.costUsd) ? st.costUsd : 0;
+      const dIn = (isNonNegFinite(st.uncachedIn) ? st.uncachedIn : 0) + (isNonNegFinite(st.cacheWrite) ? st.cacheWrite : 0);
+      const dOut = isNonNegFinite(st.out) ? st.out : 0;
+      const dCache = isNonNegFinite(st.cacheRead) ? st.cacheRead : 0;
+      costUsd += c;
+      rawTokens += dIn + dOut + dCache;
+      const mKey = resolveModelPricingKey(st.model || '');
+      addModelCounts(byModel, mKey, dIn, dOut, dCache);
+    }
+  }
+  const modelDeltas = Object.entries(byModel).map(([mKey, counts]) => ({
+    mKey,
+    dIn: counts.in,
+    dOut: counts.out,
+    dCache: counts.cache,
+  }));
+  return { costUsd, rawTokens, modelDeltas };
 }
 
 /**
@@ -627,17 +724,25 @@ function foldObservationIntoLedger(ledger, observation) {
   }
 
   const accountKey = normalizeAccountKey(observation?.accountKey);
+  const switchedAccount = Boolean(nextLedger.lastAccountKey && nextLedger.lastAccountKey !== accountKey);
+  if (nextLedger.lastAccountKey !== accountKey) {
+    nextLedger.lastAccountKey = accountKey;
+    changed = true;
+  }
   if (!isObject(nextLedger.accounts[accountKey])) {
     nextLedger.accounts[accountKey] = {
       tier: null,
       lastSeenAt: now,
       sessions: {},
+      brainFiles: {},
+      brainScanAt: null,
       buckets: {},
     };
     changed = true;
   }
   const account = nextLedger.accounts[accountKey];
   if (!isObject(account.sessions)) account.sessions = {};
+  if (!isObject(account.brainFiles)) account.brainFiles = {};
   if (!isObject(account.buckets)) account.buckets = {};
   account.lastSeenAt = now;
 
@@ -682,7 +787,20 @@ function foldObservationIntoLedger(ledger, observation) {
         const reading = wins[winType];
         if (!reading || !Number.isFinite(reading.remainingFraction)) continue;
         const prevWin = bucketState.windows[winType];
-        if (!prevWin) {
+        const jitterMs = WINDOW_JITTER_MS[winType] || WINDOW_JITTER_MS.fiveHour;
+        const prevResetMs = prevWin ? parseResetMs(prevWin.resetMs ?? prevWin.resetTime) : null;
+        const newResetMs = parseResetMs(reading.resetTime);
+        const prevIsUnconsumedPlaceholder = Boolean(
+          prevWin &&
+          prevResetMs !== null &&
+          newResetMs !== null &&
+          newResetMs > now &&
+          newResetMs < prevResetMs - jitterMs &&
+          (!Number.isFinite(prevWin.lastRemaining) || prevWin.lastRemaining >= 1 - 1e-6) &&
+          (Number(prevWin.observedDeltaQ) || 0) <= 0
+        );
+
+        if (!prevWin || prevIsUnconsumedPlaceholder) {
           bucketState.windows[winType] = createEmptyWindowState(reading, winType, now);
           windowNewlyCreated[`${bKey}:${winType}`] = true;
           changed = true;
@@ -698,7 +816,6 @@ function foldObservationIntoLedger(ledger, observation) {
             changed = true;
           }
           // Refresh resetMs within jitter tolerance if previously missing.
-          const newResetMs = parseResetMs(reading.resetTime);
           if (prevWin.resetMs === null && newResetMs !== null) {
             prevWin.resetMs = newResetMs;
             prevWin.openedAt = newResetMs - (WINDOW_DURATION_MS[winType] || WINDOW_DURATION_MS.fiveHour);
@@ -709,15 +826,133 @@ function foldObservationIntoLedger(ledger, observation) {
     }
   }
 
-  // 2. Monotonic per-session token delta extraction & attribution to active bucket's windows.
+  // 2a. Incremental brain transcript sync: fold background /swarm, /boost, subagent,
+  // and concurrent-terminal usage across ALL buckets BEFORE quota-tick sampling.
+  const brainSync = observation?.brainSync || null;
+  if (brainSync && brainSync.hasBrainDir && Array.isArray(brainSync.changed)) {
+    const prevScanAt = (typeof account.brainScanAt === 'number' && Number.isFinite(account.brainScanAt) && account.brainScanAt > 0)
+      ? account.brainScanAt
+      : null;
+    const isFirstScan = prevScanAt === null;
+
+    for (const conv of brainSync.changed) {
+      if (!conv || !conv.convId) continue;
+      const prevFile = isObject(account.brainFiles[conv.convId]) ? account.brainFiles[conv.convId] : null;
+      const nextSummary = summarizeBrainConv(conv);
+
+      if (!switchedAccount) {
+        for (const [bKey, currB] of Object.entries(nextSummary.buckets)) {
+          const bucketState = account.buckets[bKey];
+          if (!isObject(bucketState?.windows)) continue;
+
+          if (prevFile) {
+            const prevB = isObject(prevFile.buckets?.[bKey]) ? prevFile.buckets[bKey] : null;
+            const prevCost = isNonNegFinite(prevB?.costUsd) ? prevB.costUsd : 0;
+            const rawDCost = Math.max(0, currB.costUsd - prevCost);
+            if (rawDCost <= 0) continue;
+
+            const modelDeltas = [];
+            let totalDRaw = 0;
+            for (const [mKey, currM] of Object.entries(currB.byModel)) {
+              const prevM = isObject(prevB?.byModel?.[mKey]) ? prevB.byModel[mKey] : null;
+              const dIn = Math.max(0, (currM.in || 0) - (prevM?.in || 0));
+              const dOut = Math.max(0, (currM.out || 0) - (prevM?.out || 0));
+              const dCache = Math.max(0, (currM.cache || 0) - (prevM?.cache || 0));
+              const dRaw = dIn + dOut + dCache;
+              if (dRaw > 0) {
+                modelDeltas.push({ mKey, dIn, dOut, dCache });
+                totalDRaw += dRaw;
+              }
+            }
+
+            for (const winType of ['fiveHour', 'weekly']) {
+              const win = bucketState.windows[winType];
+              if (!win) continue;
+              const isNewWin = Boolean(windowNewlyCreated[`${bKey}:${winType}`]);
+              if (isNewWin && win.lastRemaining < 1.0) continue;
+
+              let creditUsd = rawDCost;
+              let creditRaw = totalDRaw;
+              let creditModels = modelDeltas;
+              if (Number.isFinite(win.openedAt) && prevFile.ts < win.openedAt && Array.isArray(conv.steps)) {
+                const winSteps = aggregateBucketStepsSince(conv.steps, bKey, win.openedAt);
+                creditUsd = Math.min(rawDCost, winSteps.costUsd);
+                creditRaw = Math.min(totalDRaw, winSteps.rawTokens);
+                creditModels = winSteps.modelDeltas;
+              }
+              if (creditUsd > 0) {
+                win.liveUnits += creditUsd;
+                win.pendingRawTokens = (win.pendingRawTokens || 0) + creditRaw;
+                if (!isObject(win.pendingByModel)) win.pendingByModel = {};
+                for (const md of creditModels) {
+                  addModelCounts(win.pendingByModel, md.mKey, md.dIn, md.dOut, md.dCache);
+                }
+                changed = true;
+              }
+            }
+          } else {
+            for (const winType of ['fiveHour', 'weekly']) {
+              const win = bucketState.windows[winType];
+              if (!win) continue;
+              const isNewWin = Boolean(windowNewlyCreated[`${bKey}:${winType}`]);
+              if (isFirstScan && win.lastRemaining < 1.0) continue;
+              if (isNewWin && win.lastRemaining < 1.0) continue;
+
+              const winOpen = Number.isFinite(win.openedAt) ? win.openedAt : 0;
+              const startedInsideWin = Number.isFinite(nextSummary.firstTs) && nextSummary.firstTs >= winOpen;
+              const minStepTs = (prevScanAt !== null && !startedInsideWin)
+                ? Math.max(winOpen, prevScanAt)
+                : winOpen;
+
+              const prevLegacySess = isObject(account.sessions[conv.convId]) ? account.sessions[conv.convId] : null;
+              const legacyAlreadyCredited = (prevLegacySess && bKey === bucketKey && isNonNegFinite(prevLegacySess.costUsd))
+                ? prevLegacySess.costUsd
+                : 0;
+
+              const winSteps = Array.isArray(conv.steps)
+                ? aggregateBucketStepsSince(conv.steps, bKey, minStepTs)
+                : { costUsd: currB.costUsd, rawTokens: 0, modelDeltas: [] };
+              const creditUsd = Math.max(0, winSteps.costUsd - legacyAlreadyCredited);
+              if (creditUsd > 0) {
+                win.liveUnits += creditUsd;
+                win.pendingRawTokens = (win.pendingRawTokens || 0) + winSteps.rawTokens;
+                if (!isObject(win.pendingByModel)) win.pendingByModel = {};
+                for (const md of winSteps.modelDeltas) {
+                  addModelCounts(win.pendingByModel, md.mKey, md.dIn, md.dOut, md.dCache);
+                }
+                changed = true;
+              }
+            }
+          }
+        }
+      }
+
+      account.brainFiles[conv.convId] = nextSummary;
+      changed = true;
+    }
+
+    if (account.brainScanAt === null || account.brainScanAt === undefined || brainSync.changed.length > 0 || switchedAccount) {
+      account.brainScanAt = now;
+      changed = true;
+    }
+  }
+
+  // 2b. Monotonic per-session token delta extraction & attribution to active bucket's windows
+  // (skipped when this sessionId is already tracked authoritatively by brainSync to prevent double-counting).
   const rawSessionId = observation?.sessionId;
   const sessionId = typeof rawSessionId === 'string' ? rawSessionId.trim() : '';
   const tokens = observation?.tokens || null;
   const sessionStartedAt = Number.isFinite(observation?.sessionStartedAt)
     ? observation.sessionStartedAt
     : null;
+  const sessionCoveredByBrain = Boolean(
+    sessionId &&
+    brainSync?.hasBrainDir &&
+    brainSync.presentConvIds instanceof Set &&
+    brainSync.presentConvIds.has(sessionId)
+  );
 
-  if (sessionId && isObject(tokens)) {
+  if (sessionId && isObject(tokens) && !sessionCoveredByBrain) {
     const prevSess = account.sessions[sessionId];
     const includesCache = Boolean(tokens.includesCache);
     const obsTotalIn = Math.max(0, Number(tokens.totalIn) || 0);
@@ -854,6 +1089,16 @@ function foldObservationIntoLedger(ledger, observation) {
         const win = account.buckets[bKey].windows[winType];
         if (!reading || !win || !Number.isFinite(reading.remainingFraction)) continue;
         if (windowNewlyCreated[`${bKey}:${winType}`]) continue;
+
+        // Skip readings whose resetTime belongs to a different cycle (e.g. rejected premature
+        // synthetic 1.0/now+7d blip or stale earlier-cycle reading) so we never compute dQ
+        // across mismatched cycles.
+        const winResetMs = parseResetMs(win.resetMs ?? win.resetTime);
+        const readingResetMs = parseResetMs(reading.resetTime);
+        const jitterMs = WINDOW_JITTER_MS[winType] || WINDOW_JITTER_MS.fiveHour;
+        if (winResetMs !== null && readingResetMs !== null && Math.abs(readingResetMs - winResetMs) > jitterMs) {
+          continue;
+        }
 
         const currRemaining = clamp(0, 1, reading.remainingFraction);
         const dQ = win.lastRemaining - currRemaining;
@@ -1189,12 +1434,51 @@ function migrateV2Ledger(raw) {
   return raw;
 }
 
-function readLedger(ledgerPath) {
+function migrateV3Ledger(raw, rootDir = null) {
+  if (!isObject(raw) || raw.version !== 3 || !isObject(raw.accounts)) return raw;
+  raw.version = LEDGER_VERSION;
+
+  const hasBrainDir = Boolean(rootDir && fs.existsSync(path.join(rootDir, 'brain')));
+
+  for (const account of Object.values(raw.accounts)) {
+    if (!isObject(account)) continue;
+    if (!isObject(account.brainFiles)) account.brainFiles = {};
+    account.brainScanAt = null;
+
+    if (!hasBrainDir || !isObject(account.buckets)) continue;
+
+    // Reset v3 priors and window accumulators polluted by missing subagents and
+    // multi-terminal false rollovers so brain/ backfill immediately recalibrates cleanly.
+    for (const bucket of Object.values(account.buckets)) {
+      if (!isObject(bucket)) continue;
+      bucket.prior = {};
+      if (!isObject(bucket.windows)) continue;
+      for (const winType of ['fiveHour', 'weekly']) {
+        const win = bucket.windows[winType];
+        if (!isObject(win)) continue;
+        win.liveUnits = 0;
+        win.lastTickUnits = 0;
+        win.observedUnits = 0;
+        win.observedDeltaQ = 0;
+        win.observedRawTokens = 0;
+        win.pendingRawTokens = 0;
+        win.byModel = {};
+        win.pendingByModel = {};
+        delete win.backfillAttempted;
+      }
+    }
+  }
+
+  return raw;
+}
+
+function readLedger(ledgerPath, rootDir = null) {
   try {
     const raw = JSON.parse(fs.readFileSync(ledgerPath, 'utf8'));
     if (!isObject(raw) || !isObject(raw.accounts)) {
       return null;
     }
+    const effectiveRoot = rootDir || path.dirname(ledgerPath);
     let migrated = raw;
     if (migrated.version === 1) {
       migrated = migrateV1Ledger(migrated);
@@ -1202,6 +1486,10 @@ function readLedger(ledgerPath) {
     }
     if (migrated.version === 2) {
       migrated = migrateV2Ledger(migrated);
+      migrated.version = 3;
+    }
+    if (migrated.version === 3) {
+      migrated = migrateV3Ledger(migrated, effectiveRoot);
     }
     if (migrated.version !== LEDGER_VERSION) {
       return null;
@@ -1281,10 +1569,10 @@ function maybeBackfillBucketPriorsFromBrain(bucketState, bucketKey, rootDir, opt
         if (st.bucket !== bucketKey) continue;
         if (st.ts === null || st.ts < win.openedAt) continue;
         winCostUsd += st.costUsd || 0;
-        const stepRaw = (st.uncachedIn || 0) + (st.cacheRead || 0) + (st.out || 0);
+        const stepRaw = (st.uncachedIn || 0) + (st.cacheWrite || 0) + (st.cacheRead || 0) + (st.out || 0);
         winRawTokens += stepRaw;
         const mKey = resolveModelPricingKey(st.model || '');
-        addModelCounts(mixMap, mKey, st.uncachedIn || 0, st.out || 0, st.cacheRead || 0);
+        addModelCounts(mixMap, mKey, (st.uncachedIn || 0) + (st.cacheWrite || 0), st.out || 0, st.cacheRead || 0);
       }
     }
 
@@ -1342,7 +1630,31 @@ function getQuotaCapacityEstimates(agyData, state = null, quotaData = null, opti
 
   const rootDir = typeof deps?.rootDir === 'function' ? deps.rootDir() : null;
   const ledgerPath = options?.ledgerPath || getQuotaCapacityLedgerPath(rootDir);
-  const stored = readLedger(ledgerPath);
+  const stored = readLedger(ledgerPath, rootDir);
+  const normalizedAccountKey = normalizeAccountKey(accountKeyInput);
+  const prevAccount = stored?.accounts?.[normalizedAccountKey] || null;
+  const prevBrainFiles = prevAccount?.brainFiles || null;
+
+  // Bound brain scan to the earliest active window open time (at most SESSION_TTL_MS ago)
+  // so cold-start migration shares parser cache with daily-cost and skips pre-window archives.
+  let earliestWinOpen = Infinity;
+  for (const wins of Object.values(bucketWindows)) {
+    if (!isObject(wins)) continue;
+    for (const winType of ['fiveHour', 'weekly']) {
+      const resetMs = parseResetMs(wins[winType]?.resetTime);
+      if (resetMs !== null) {
+        const opened = resetMs - (WINDOW_DURATION_MS[winType] || WINDOW_DURATION_MS.fiveHour);
+        if (opened < earliestWinOpen) earliestWinOpen = opened;
+      }
+    }
+  }
+  const ttlFloor = Math.max(0, now - SESSION_TTL_MS);
+  const brainMinMtime = Number.isFinite(earliestWinOpen)
+    ? Math.max(ttlFloor, earliestWinOpen)
+    : ttlFloor;
+  const brainSync = rootDir
+    ? scanBrainTranscriptsIncremental(rootDir, brainMinMtime, prevBrainFiles)
+    : null;
 
   const modelForPricing = rawModelId || rawModelDisplay;
   const modelKey = resolveModelPricingKey(modelForPricing);
@@ -1363,12 +1675,14 @@ function getQuotaCapacityEstimates(agyData, state = null, quotaData = null, opti
     sessionStartedAt,
     tokens,
     bucketWindows,
+    brainSync,
     options,
   });
 
   const account = folded.ledger.accounts[folded.accountKey];
   const bucketState = account?.buckets?.[activeBucket];
-  if (bucketState && maybeBackfillBucketPriorsFromBrain(bucketState, activeBucket, rootDir, options)) {
+  const isSingleAccountMachine = Object.keys(folded.ledger.accounts).length <= 1;
+  if (bucketState && isSingleAccountMachine && maybeBackfillBucketPriorsFromBrain(bucketState, activeBucket, rootDir, options)) {
     folded.changed = true;
   }
 

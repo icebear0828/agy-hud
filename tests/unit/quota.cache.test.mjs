@@ -353,6 +353,95 @@ describe('quota / cache', () => {
       assert.equal(merged.claude.fiveHour.resetTime, future5h, 'must not wipe valid resetTime with undefined');
     });
 
+    test('mergeProviderQuota ignores stale higher remainingFraction from another terminal within same resetTime cycle', () => {
+      const now = Date.parse('2026-12-10T03:56:00Z');
+      const same5hReset = '2026-12-10T06:07:33Z';
+      const sameWeekReset = '2026-12-12T21:52:26Z';
+      const next5hReset = '2026-12-10T11:07:33Z';
+
+      const prev = {
+        google: {
+          fiveHour: { remainingFraction: 0.86069906, resetTime: same5hReset },
+          weekly: { remainingFraction: 0.47147083, resetTime: sameWeekReset },
+        },
+      };
+      // Stale idle terminal sends higher remainingFraction with identical resetTime
+      const staleIncoming = {
+        google: {
+          fiveHour: { remainingFraction: 0.90524, resetTime: same5hReset },
+          weekly: { remainingFraction: 0.4727418, resetTime: sameWeekReset },
+        },
+      };
+
+      const mergedStale = mergeProviderQuota(prev, staleIncoming, now);
+      assert.equal(mergedStale.google.fiveHour.remainingFraction, 0.86069906, 'must not regress 5h remaining upward within same resetTime');
+      assert.equal(mergedStale.google.weekly.remainingFraction, 0.47147083, 'must not regress weekly remaining upward within same resetTime');
+
+      // Real rollover near/after expiry MUST be accepted even though remainingFraction jumped to 1.0
+      const nearExpiryNow = Date.parse('2026-12-10T06:05:00Z'); // within 5m clock jitter of 06:07:33Z
+      const rolloverIncoming = {
+        google: {
+          fiveHour: { remainingFraction: 1.0, resetTime: next5hReset },
+        },
+      };
+      const mergedRollover = mergeProviderQuota(prev, rolloverIncoming, nearExpiryNow);
+      assert.equal(mergedRollover.google.fiveHour.remainingFraction, 1.0);
+      assert.equal(mergedRollover.google.fiveHour.resetTime, next5hReset);
+    });
+
+    test('mergeProviderQuota rejects premature synthetic 100%/now+7d blip and self-heals a poisoned 100% cache from live consumed stdin', () => {
+      const now = Date.parse('2026-12-10T04:23:12Z');
+      const realWeekReset = '2026-12-12T21:52:26Z'; // 2d 17h away
+      const syntheticWeekReset = '2026-12-17T04:23:12Z'; // exact now + 7d
+
+      // 1. Active consumed cycle must NOT be wiped by a transient 100% / now+7d blip
+      const activePrev = {
+        google: {
+          weekly: { remainingFraction: 0.4655, resetTime: realWeekReset },
+        },
+      };
+      const syntheticBlip = {
+        google: {
+          weekly: { remainingFraction: 1.0, resetTime: syntheticWeekReset },
+        },
+      };
+      const guarded = mergeProviderQuota(activePrev, syntheticBlip, now);
+      assert.equal(guarded.google.weekly.remainingFraction, 0.4655);
+      assert.equal(guarded.google.weekly.resetTime, realWeekReset);
+
+      // 2. Already-poisoned cache holding 100% / Dec 17 MUST self-heal when real non-expired
+      //    consumed stdin (46.58% / Dec 12) arrives
+      const poisonedPrev = {
+        google: {
+          weekly: { remainingFraction: 1.0, resetTime: syntheticWeekReset },
+        },
+      };
+      const realStdin = {
+        google: {
+          weekly: { remainingFraction: 0.46586826, resetTime: realWeekReset },
+        },
+      };
+      const healed = mergeProviderQuota(poisonedPrev, realStdin, now + 60_000);
+      assert.equal(healed.google.weekly.remainingFraction, 0.46586826);
+      assert.equal(healed.google.weekly.resetTime, realWeekReset);
+
+      // 3. After a genuine rollover WITH consumption (0.95 / Dec 19), a stale earlier-cycle
+      //    non-expired reading is still rejected
+      const realNewCyclePrev = {
+        google: {
+          weekly: { remainingFraction: 0.95, resetTime: '2026-12-19T21:52:26Z' },
+        },
+      };
+      const staleEarlierCycle = {
+        google: {
+          weekly: { remainingFraction: 0.46586826, resetTime: realWeekReset },
+        },
+      };
+      const keptNew = mergeProviderQuota(realNewCyclePrev, staleEarlierCycle, now + 60_000);
+      assert.equal(keptNew.google.weekly.remainingFraction, 0.95);
+      assert.equal(keptNew.google.weekly.resetTime, '2026-12-19T21:52:26Z');
+    });
+
     test('writeCache creates missing parent dir, ignores past resetTime, and considers providerQuota resetTime', () => {
       const previousCache = fs.existsSync(CACHE_PATH) ? fs.readFileSync(CACHE_PATH, 'utf8') : null;
       const cacheDir = path.dirname(CACHE_PATH);

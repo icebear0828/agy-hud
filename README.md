@@ -14,7 +14,7 @@
 
 ## What it looks like
 
-agy-hud supports three quota display modes: **Table Mode** (default), **Compact Mode** (inline quota + provider-grouped mini bars), and **Models Mode** (per-model 2-column grid).
+agy-hud supports four quota display modes: **Table Mode** (default), **Compact Mode** (inline quota + provider-grouped mini bars), **Models Mode** (per-model 2-column grid), and **Adaptive Mode** (opt-in width-aware 2-row layout with bracketless gauges, compatible with `cmux` and narrow/wide terminals).
 
 ### Table Mode (Default)
 2x2 provider quota overview (`Google 5h/week` & `Claude 5h/week`, plus dedicated `Argon` row when present), paired with **model-invariant available USD quota budget (`≈ Budget`)** and **active-model 5h & weekly token capacity (`≈ Est`)** calibrated from your actual burn rate and upstream Gemini pricing.
@@ -38,6 +38,14 @@ icebear2451@gmail.com │ agy-hud │ ⎇ main │ Gemini 4 Carbon(H) │ Google
 ⚿ Tokens 29.2M │ ⛁ 224.6k/1M [██░░░░░░░░] 22% │ Quota: 49% ~4d9h (~$362.25/$732.44 · ~1.2B/2.4B)
 1 MEMORY.md │ 1 hooks
 Anthropic: Opus███ Sonnet███ │ OpenAI: GPT███ │ Google: Carbon██░
+```
+
+### Adaptive Mode (Opt-in)
+Width-aware 2-row layout designed for `cmux` and narrow or wide terminals: a pure-text metadata row (model, session mode badges, workspace/Git, compact plan name, runtime counters) paired with a single unified bracketless gauge row (context window + provider 5h/weekly quotas), automatically wrapping cleanly to terminal width (or `display.maxWidth`).
+
+```
+[Neon ◑ xhigh] [plan] │ my-repo git:(main) │ Ultra │ 1 agent · 2 bg
+Context ████░░░░ 25% (250k/1M) │ Google 5h ███████░ 85% · wk ███████░ 90% │ Claude 5h ████████ 100% · wk ████░░░░ 50%
 ```
 
 ### Layout breakdown
@@ -216,6 +224,9 @@ Run `node ~/.gemini/antigravity-cli/agy-hud-runtime/runtime/bin/agy-hud.js --con
     "showQuotaCapacity": true,
     "showTurnCacheHitRate": false,
     "showImageQuota": false,
+    "showModeBadges": true,
+    "showRuntimeBadges": true,
+    "compactPlanName": true,
     "showSpeed": false,
     "showCost": false,
     "showDailyCost": false,

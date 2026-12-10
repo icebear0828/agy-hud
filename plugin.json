@@ -1,3 +1,8 @@
 {
-  "name": "agy-hud"
+  "name": "agy-hud",
+  "displayName": "AGY HUD",
+  "version": "0.3.8",
+  "description": "Real-time statusline HUD for Antigravity CLI showing quota, USD budget, cost, cache hit rate, and token usage.",
+  "homepage": "https://github.com/icebear0828/agy-hud#readme",
+  "repository": "https://github.com/icebear0828/agy-hud"
 }

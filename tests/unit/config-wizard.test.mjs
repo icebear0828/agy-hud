@@ -42,7 +42,7 @@ describe('config-wizard / state & menu reducer', () => {
     assert.deepEqual(ws.config.theme, customTheme);
   });
 
-  test('quotaStyle supports table, models, and compact without overwriting models as Table', () => {
+  test('quotaStyle cycles models -> compact -> adaptive -> table -> models without overwriting models as Table', () => {
     const ws = createWizardState({ display: { quotaStyle: 'models' } }, { localExists: false });
     const items = buildMenuItems(ws);
     const quotaItem = items.find(i => i.key === 'quotaStyle');
@@ -52,11 +52,42 @@ describe('config-wizard / state & menu reducer', () => {
     assert.equal(ws.config.display.quotaStyle, 'compact');
     assert.equal(quotaItem.getValue(), 'Compact');
     quotaItem.toggle();
+    assert.equal(ws.config.display.quotaStyle, 'adaptive');
+    assert.equal(quotaItem.getValue(), 'Adaptive');
+    quotaItem.toggle();
     assert.equal(ws.config.display.quotaStyle, 'table');
     assert.equal(quotaItem.getValue(), 'Table');
     quotaItem.toggle();
     assert.equal(ws.config.display.quotaStyle, 'models');
     assert.equal(quotaItem.getValue(), 'Models');
+  });
+
+  test('preserves quotaStyle: adaptive across buildMenuItems and renderWizardScreen without resetting to Table', () => {
+    const ws = createWizardState({
+      language: 'en',
+      display: {
+        quotaStyle: 'adaptive',
+        unicode: false,
+        showModeBadges: false,
+        maxWidth: 120,
+      },
+    }, { localExists: false });
+    const items = buildMenuItems(ws);
+    const quotaItem = items.find(i => i.key === 'quotaStyle');
+    const gitItem = items.find(i => i.key === 'showGit');
+
+    assert.equal(quotaItem.getValue(), 'Adaptive');
+    assert.equal(ws.config.display.quotaStyle, 'adaptive');
+
+    const screen = renderWizardScreen(ws, items).replace(ANSI_RE, '');
+    assert.match(screen, /Quota Display Mode: Adaptive/);
+    assert.doesNotMatch(screen, /Failed to render preview/);
+
+    gitItem.toggle();
+    assert.equal(ws.config.display.quotaStyle, 'adaptive');
+    assert.equal(ws.config.display.showModeBadges, false);
+    assert.equal(ws.config.display.maxWidth, 120);
+    assert.equal(quotaItem.getValue(), 'Adaptive');
   });
 
   test('iconSet supports Auto (detect) and deletes display.unicode when returning to Auto', () => {

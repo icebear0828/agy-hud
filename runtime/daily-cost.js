@@ -9,9 +9,12 @@ const {
   calculateTokenDeltaCost,
   isRoutedModelId,
 } = require('./cost.js');
-const { scanBrainTranscriptSteps } = require('./parser.js');
+const {
+  scanBrainTranscriptSteps,
+  scanBrainTranscriptsIncremental,
+} = require('./parser.js');
 
-const DAILY_LEDGER_VERSION = 2;
+const DAILY_LEDGER_VERSION = 3;
 const DAILY_COST_WRITE_THROTTLE_MS = 30_000;
 const SESSION_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const SEVEN_DAY_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
@@ -69,18 +72,28 @@ function readLedger(ledgerPath) {
         total: s.total,
         ts: s.ts,
         ...(s.fromTranscript ? { fromTranscript: true } : {}),
+        ...(isAmount(s.mtimeMs) ? { mtimeMs: s.mtimeMs } : {}),
+        ...(isAmount(s.size) ? { size: s.size } : {}),
         ...(tokens ? { tokens } : {}),
       };
     }
     const week = isObject(raw.week) ? raw.week : {};
+    const carriedSessions = {};
+    if (isObject(week.carriedSessions)) {
+      for (const [cid, amt] of Object.entries(week.carriedSessions)) {
+        if (isAmount(amt) && amt > 0) carriedSessions[cid] = amt;
+      }
+    }
     return {
-      version: raw.version === DAILY_LEDGER_VERSION ? DAILY_LEDGER_VERSION : 1,
+      version: typeof raw.version === 'number' && Number.isFinite(raw.version) ? raw.version : 1,
       date: raw.date,
       sessions,
       week: {
         start: (isAmount(week.start) && week.start > 0) ? week.start : null,
         carry: isAmount(week.carry) ? week.carry : 0,
+        carriedSessions,
       },
+      ...(isAmount(raw.lastBrainScanAt) && raw.lastBrainScanAt > 0 ? { lastBrainScanAt: raw.lastBrainScanAt } : {}),
     };
   } catch {
     return null;
@@ -132,13 +145,25 @@ function getCostTotals(agyData, options = {}, deps = defaultDeps, state = null) 
   const rootDir = deps.rootDir();
   const ledgerPath = getDailyCostLedgerPath(rootDir);
   const stored = readLedger(ledgerPath);
-  const ledger = stored ?? { version: DAILY_LEDGER_VERSION, date: today, sessions: {}, week: { start: now, carry: 0 } };
+  const ledger = stored ?? {
+    version: DAILY_LEDGER_VERSION,
+    date: today,
+    sessions: {},
+    week: { start: now, carry: 0, carriedSessions: {} },
+  };
+  if (!isObject(ledger.week.carriedSessions)) {
+    ledger.week.carriedSessions = {};
+  }
   let changed = stored === null;
 
   // Sessions unseen for a day leave the ledger, but their spend stays inside the week.
   for (const [id, session] of Object.entries(ledger.sessions)) {
     if (now - session.ts > SESSION_MAX_AGE_MS) {
-      ledger.week.carry += Math.max(0, session.total - session.weekBaseline);
+      const carried = Math.max(0, session.total - session.weekBaseline);
+      ledger.week.carry += carried;
+      if (carried > 0) {
+        ledger.week.carriedSessions[id] = (ledger.week.carriedSessions[id] || 0) + carried;
+      }
       delete ledger.sessions[id];
       changed = true;
     }
@@ -175,24 +200,44 @@ function getCostTotals(agyData, options = {}, deps = defaultDeps, state = null) 
     ? resetAt - SEVEN_DAY_WINDOW_MS
     : null;
 
-  if (windowStart !== null && ledger.week.start + WEEK_RESET_JITTER_MS < windowStart) {
+  const hasActiveWeekSpend = ledger.week.carry > 0 ||
+    Object.values(ledger.sessions).some(s => Math.max(0, s.total - s.weekBaseline) > 0);
+  const isSyntheticFullReset =
+    typeof options?.sevenDayRemainingFraction === 'number' &&
+    Number.isFinite(options.sevenDayRemainingFraction) &&
+    options.sevenDayRemainingFraction >= 1 - 1e-6 &&
+    hasActiveWeekSpend &&
+    ledger.week.start + SEVEN_DAY_WINDOW_MS > now + WEEK_RESET_JITTER_MS;
+
+  const effectiveWindowStart = isSyntheticFullReset ? null : windowStart;
+
+  if (effectiveWindowStart !== null && ledger.week.start + WEEK_RESET_JITTER_MS < effectiveWindowStart) {
     for (const session of Object.values(ledger.sessions)) {
       session.weekBaseline = session.total;
     }
-    ledger.week = { start: now, carry: 0 };
+    ledger.week = { start: Math.min(now, effectiveWindowStart), carry: 0, carriedSessions: {} };
     changed = true;
   }
 
-  // One-time v1 -> v2 migration: repair historical undercounted single-turn context_window
-  // ledger entries from authoritative per-step brain transcripts when `<rootDir>/brain` exists.
-  if (ledger.version < DAILY_LEDGER_VERSION) {
-    ledger.version = DAILY_LEDGER_VERSION;
-    changed = true;
-    const todayStartMs = localMidnightMs(now);
-    const effectiveWeekStart = windowStart !== null ? windowStart : (ledger.week.start ?? todayStartMs);
+  const todayStartMs = localMidnightMs(now);
+  const effectiveWeekStart = effectiveWindowStart !== null ? effectiveWindowStart : (ledger.week.start ?? todayStartMs);
+
+  // One-time v1/v2 -> v3 migration, or backward week.start self-healing when real
+  // sevenDayResetAt returns after a poisoned future resetTime: rebuild ledger from
+  // authoritative per-step brain transcripts (including background /swarm, /boost, subagents).
+  const needsBackwardWeekHeal = effectiveWindowStart !== null &&
+    effectiveWindowStart + WEEK_RESET_JITTER_MS < ledger.week.start;
+  let didFullBrainRebuild = false;
+  if (ledger.version < DAILY_LEDGER_VERSION || needsBackwardWeekHeal) {
+    if (ledger.version < DAILY_LEDGER_VERSION) {
+      ledger.version = DAILY_LEDGER_VERSION;
+      changed = true;
+    }
     const scanned = scanBrainTranscriptSteps(rootDir, Math.min(todayStartMs, effectiveWeekStart));
     if (scanned.length > 0) {
+      didFullBrainRebuild = true;
       let rebuiltCarry = 0;
+      const rebuiltCarriedSessions = {};
       const rebuiltSessions = {};
       for (const conv of scanned) {
         let convTodayUsd = 0;
@@ -208,14 +253,90 @@ function getCostTotals(agyData, options = {}, deps = defaultDeps, state = null) 
             sessionBaseline: 0,
             total: conv.totalCostUsd,
             ts: conv.lastTs,
+            mtimeMs: conv.mtimeMs,
+            size: conv.size,
             fromTranscript: true,
           };
         } else if (convWeekUsd > 0) {
           rebuiltCarry += convWeekUsd;
+          rebuiltCarriedSessions[conv.convId] = convWeekUsd;
+        }
+      }
+      for (const [sid, s] of Object.entries(ledger.sessions)) {
+        if (!s.fromTranscript && !rebuiltSessions[sid]) {
+          rebuiltSessions[sid] = s;
         }
       }
       ledger.sessions = rebuiltSessions;
-      ledger.week = { start: effectiveWeekStart, carry: rebuiltCarry };
+      ledger.week = { start: effectiveWeekStart, carry: rebuiltCarry, carriedSessions: rebuiltCarriedSessions };
+      ledger.lastBrainScanAt = now;
+      changed = true;
+    } else if (needsBackwardWeekHeal) {
+      ledger.week.start = effectiveWeekStart;
+      changed = true;
+    }
+  }
+
+  // Incremental brain sync: pick up background /swarm, /boost, subagent, and concurrent-terminal
+  // transcripts whose (mtimeMs, size) changed since last scan without double-counting.
+  let brainHasDir = didFullBrainRebuild;
+  if (!didFullBrainRebuild) {
+    const scanMinMtime = ledger.lastBrainScanAt
+      ? Math.min(Math.max(0, now - SESSION_MAX_AGE_MS), ledger.lastBrainScanAt)
+      : Math.min(todayStartMs, effectiveWeekStart);
+    const brainScan = scanBrainTranscriptsIncremental(rootDir, scanMinMtime, ledger.sessions);
+    brainHasDir = brainScan.hasBrainDir;
+    if (brainScan.hasBrainDir) {
+      for (const conv of brainScan.changed) {
+        let convTodayUsd = 0;
+        let convWeekUsd = 0;
+        for (const st of conv.steps) {
+          if (st.ts !== null && st.ts >= todayStartMs) convTodayUsd += st.costUsd;
+          if (st.ts !== null && st.ts >= effectiveWeekStart) convWeekUsd += st.costUsd;
+        }
+        if (now - conv.lastTs <= SESSION_MAX_AGE_MS) {
+          const existing = ledger.sessions[conv.convId];
+          if (existing && existing.fromTranscript) {
+            if (conv.totalCostUsd > existing.total) {
+              existing.total = conv.totalCostUsd;
+              changed = true;
+            }
+            if (conv.lastTs > existing.ts) existing.ts = conv.lastTs;
+            if (existing.mtimeMs !== conv.mtimeMs || existing.size !== conv.size) {
+              existing.mtimeMs = conv.mtimeMs;
+              existing.size = conv.size;
+              changed = true;
+            }
+          } else {
+            const alreadyCarried = ledger.week.carriedSessions[conv.convId] || 0;
+            const baseline = Math.max(0, conv.totalCostUsd - convTodayUsd);
+            const weekBaseline = Math.min(
+              conv.totalCostUsd,
+              Math.max(0, conv.totalCostUsd - convWeekUsd) + alreadyCarried
+            );
+            ledger.sessions[conv.convId] = {
+              baseline,
+              weekBaseline,
+              sessionBaseline: 0,
+              total: conv.totalCostUsd,
+              ts: conv.lastTs,
+              mtimeMs: conv.mtimeMs,
+              size: conv.size,
+              fromTranscript: true,
+            };
+            changed = true;
+          }
+        } else if (convWeekUsd > 0) {
+          const alreadyCarried = ledger.week.carriedSessions[conv.convId] || 0;
+          const deltaCarry = Math.max(0, convWeekUsd - alreadyCarried);
+          if (deltaCarry > 0) {
+            ledger.week.carry += deltaCarry;
+            ledger.week.carriedSessions[conv.convId] = alreadyCarried + deltaCarry;
+            changed = true;
+          }
+        }
+      }
+      ledger.lastBrainScanAt = now;
     }
   }
 
@@ -246,12 +367,15 @@ function getCostTotals(agyData, options = {}, deps = defaultDeps, state = null) 
         session.ts = now;
       }
     } else if (!routedBlocked && state?.transcriptTotals?.stepsWithUsage > 0) {
-      const tt = state.transcriptTotals;
+      // When brain/ sync is active, record ONLY the parent session's own cost under sessionId
+      // so child subagents tracked individually by brain/ sync are never double-counted.
+      const tt = (brainHasDir && state.transcriptTotals.own)
+        ? state.transcriptTotals.own
+        : state.transcriptTotals;
       const totalCost = Math.max(0, Number(tt.costUsd) || 0);
       const session = ledger.sessions[sessionId];
       if (!session || !session.fromTranscript) {
-        const todayStartMs = localMidnightMs(now);
-        const effectiveWeekStart = windowStart !== null ? windowStart : (ledger.week.start ?? todayStartMs);
+        const alreadyCarried = ledger.week.carriedSessions[sessionId] || 0;
         let baseline = session ? session.baseline : totalCost;
         let weekBaseline = session ? session.weekBaseline : totalCost;
         if (Array.isArray(tt.steps) && tt.steps.length > 0) {
@@ -262,7 +386,7 @@ function getCostTotals(agyData, options = {}, deps = defaultDeps, state = null) 
             if (Number.isFinite(st.ts) && st.ts >= effectiveWeekStart) weekPart += st.costUsd || 0;
           }
           baseline = Math.max(0, totalCost - todayPart);
-          weekBaseline = Math.max(0, totalCost - weekPart);
+          weekBaseline = Math.min(totalCost, Math.max(0, totalCost - weekPart) + alreadyCarried);
         }
         ledger.sessions[sessionId] = {
           baseline,
@@ -346,11 +470,26 @@ function getCostTotals(agyData, options = {}, deps = defaultDeps, state = null) 
 
   const sum = (pick) => sessions.reduce((total, s) => total + Math.max(0, s.total - pick(s)), 0);
   const activeSession = sessionId ? ledger.sessions[sessionId] : null;
+  let sessionUsd = activeSession ? Math.max(0, activeSession.total - (activeSession.sessionBaseline ?? 0)) : null;
+  if (sessionUsd !== null && Array.isArray(state?.transcriptTotals?.childIds) && state.transcriptTotals.childIds.length > 0) {
+    let treeUsd = sessionUsd;
+    for (const cid of state.transcriptTotals.childIds) {
+      const childSess = ledger.sessions[cid];
+      if (childSess) {
+        treeUsd += Math.max(0, childSess.total - (childSess.sessionBaseline ?? 0));
+      }
+    }
+    const reportedTotal = Number(state.transcriptTotals.costUsd);
+    if (Number.isFinite(reportedTotal) && reportedTotal > treeUsd) {
+      treeUsd = reportedTotal;
+    }
+    sessionUsd = treeUsd;
+  }
 
   return {
     todayUsd: sum((s) => s.baseline),
     weekUsd: windowStart !== null ? ledger.week.carry + sum((s) => s.weekBaseline) : null,
-    sessionUsd: activeSession ? Math.max(0, activeSession.total - (activeSession.sessionBaseline ?? 0)) : null,
+    sessionUsd,
   };
 }
 

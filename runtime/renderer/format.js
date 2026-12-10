@@ -215,6 +215,54 @@ function formatQuotaPercent(fraction) {
   return Math.min(99, Math.max(0, Math.floor(fraction * 100)));
 }
 
+/**
+ * Strip the leading "Gemini " prefix from a model display name.
+ * For "Gemini <ver> <rest>", keeps "<ver> <rest>" when <rest> starts with
+ * pro/flash/ultra/nano (case-insensitive), otherwise returns "<rest>".
+ */
+function stripGeminiPrefix(base) {
+  const trimmed = String(base || '').trim();
+  const match = /^Gemini\s+([\d.]+)\s+(.+)$/i.exec(trimmed);
+  if (match) {
+    const ver = match[1];
+    const rest = match[2].trim();
+    if (/^(pro|flash|ultra|nano)\b/i.test(rest)) {
+      return `${ver} ${rest}`;
+    }
+    return rest;
+  }
+  return trimmed.replace(/^Gemini\s+/i, '').trim() || trimmed;
+}
+
+/**
+ * Shorten known subscription plan names when compact mode is enabled.
+ */
+function formatPlanLabel(plan, compact = true) {
+  if (!plan || typeof plan !== 'string' || !compact) return plan;
+  const trimmed = plan.trim();
+  if (/^google\s+ai\s+ultra$/i.test(trimmed)) return 'Ultra';
+  if (/^google\s+ai\s+pro$/i.test(trimmed)) return 'Pro';
+  if (/^google\s+ai\s+plus$/i.test(trimmed)) return 'Plus';
+  if (/^gemini\s+code\s+assist\s+enterprise$/i.test(trimmed)) return 'Enterprise';
+  if (/^gemini\s+code\s+assist\s+standard$/i.test(trimmed)) return 'Standard';
+  return trimmed;
+}
+
+/**
+ * Truncate str to at most maxLen characters ending with ellipsis.
+ */
+function truncateText(str, maxLen, ellipsis = '…') {
+  if (!str) return '';
+  const text = String(str);
+  if (typeof maxLen !== 'number' || !Number.isFinite(maxLen) || maxLen <= 0) return '';
+  if (text.length <= maxLen) return text;
+  const suffix = typeof ellipsis === 'string' ? ellipsis : '…';
+  if (maxLen <= suffix.length) {
+    return suffix.slice(0, maxLen);
+  }
+  return text.slice(0, maxLen - suffix.length) + suffix;
+}
+
 module.exports = {
   ANSI_COLORS,
   DEFAULT_THRESHOLDS,
@@ -224,6 +272,9 @@ module.exports = {
   abbreviateDisplayName,
   simplifyModelName,
   compactModelName,
+  stripGeminiPrefix,
+  formatPlanLabel,
+  truncateText,
   normalizeModelMatchValue,
   modelNamesMatch,
   modelIncludesCacheInInput,

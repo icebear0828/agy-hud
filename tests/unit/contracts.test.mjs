@@ -27,8 +27,12 @@ test('release manifests keep the same package version', () => {
   const packageJson = readJson('package.json');
   const packageLock = readJson('package-lock.json');
   const geminiExtension = readJson('gemini-extension.json');
+  const pluginJson = readJson('plugin.json');
 
   assert.equal(geminiExtension.version, packageJson.version);
+  assert.equal(pluginJson.version, packageJson.version);
+  assert.equal(typeof pluginJson.description, 'string');
+  assert.ok(pluginJson.description.trim().length > 0, 'plugin.json must include a non-empty description');
   assert.equal(packageLock.version, packageJson.version);
   assert.equal(packageLock.packages[''].version, packageJson.version);
 });
