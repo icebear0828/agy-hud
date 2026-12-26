@@ -1730,4 +1730,125 @@ describe('quota-capacity / multi-session, resumed-session, regression, multi-acc
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test('ledger self-heals a poisoned consumed far-future weekly window without corrupting prior, while still rejecting stale earlier cycle at rollover boundary', () => {
+    const dir = makeTmpDir();
+    try {
+      const now = Date.parse('2026-12-26T19:52:37Z');
+      const poisonedWeekReset = '2026-12-30T22:15:00Z';
+      const realWeekReset = '2026-12-26T21:52:26Z';
+      const reset5h = '2026-12-26T23:33:00Z';
+      const ledgerPath = path.join(dir, 'quota-capacity.json');
+
+      // Mirror real disk state: poisoned Dec 30 weekly window with 69.7% remaining, $0.06 observed
+      // over 26.46% bogus deltaQ, and $262.65 stuck pending.
+      fs.writeFileSync(ledgerPath, JSON.stringify({
+        version: 4,
+        lastAccountKey: 'acct-consumed-heal',
+        accounts: {
+          'acct-consumed-heal': {
+            tier: 'Google AI Ultra',
+            lastSeenAt: now,
+            sessions: {},
+            brainFiles: {},
+            brainScanAt: now,
+            buckets: {
+              google: {
+                prior: { fiveHour: 196.77, weekly: 2046.77 },
+                windows: {
+                  fiveHour: {
+                    resetMs: Date.parse(reset5h),
+                    openedAt: Date.parse(reset5h) - 5 * 3600_000,
+                    lastRemaining: 0.90,
+                    hasSubPercentPrecision: true,
+                    liveUnits: 20,
+                    lastTickUnits: 20,
+                    observedUnits: 20,
+                    observedDeltaQ: 0.10,
+                    observedRawTokens: 40_000_000,
+                    pendingRawTokens: 0,
+                    byModel: { 'gemini-4-neon': { in: 5_000_000, out: 500_000, cache: 34_500_000 } },
+                    pendingByModel: {},
+                  },
+                  weekly: {
+                    resetMs: Date.parse(poisonedWeekReset),
+                    openedAt: Date.parse(poisonedWeekReset) - 7 * 86400_000,
+                    lastRemaining: 0.6971624,
+                    hasSubPercentPrecision: true,
+                    liveUnits: 262.65,
+                    lastTickUnits: 0.06239,
+                    observedUnits: 0.06239,
+                    observedDeltaQ: 0.2646144,
+                    observedRawTokens: 2_320_609,
+                    pendingRawTokens: 632_223_543,
+                    byModel: { default: { in: 183_346, out: 30_471, cache: 2_106_792 } },
+                    pendingByModel: {},
+                  },
+                },
+              },
+            },
+          },
+        },
+      }));
+
+      const est = getQuotaCapacityEstimates(
+        { session_id: 's1', model: { id: 'gemini-4-neon-xhigh', display_name: 'Gemini 4 Neon (XHigh)' } },
+        { accountKey: 'acct-consumed-heal', sessionStartedAt: now - 3600_000 },
+        makeQuotaData(now + 10_000, {
+          google5h: { remainingFraction: 0.90, resetTime: reset5h },
+          googleWeek: { remainingFraction: 0.83199048, resetTime: realWeekReset },
+        }),
+        { tierName: 'Google AI Ultra' },
+        { rootDir: () => dir, now: () => now + 10_000 }
+      );
+
+      assert.equal(est.weekly.status, 'ready');
+      assert.equal(est.weekly.isPrior, true);
+      assert.equal(est.weekly.totalUsd.toFixed(2), '2046.77', 'poisoned $0.06/26% window must NOT overwrite prior.weekly');
+
+      const saved = JSON.parse(fs.readFileSync(ledgerPath, 'utf8'));
+      const savedWeek = saved.accounts['acct-consumed-heal'].buckets.google.windows.weekly;
+      assert.equal(savedWeek.resetMs, Date.parse(realWeekReset));
+      assert.equal(savedWeek.lastRemaining, 0.83199048);
+      assert.equal(savedWeek.observedDeltaQ, 0);
+      assert.equal(savedWeek.pendingRawTokens, 0);
+
+      // Genuine rollover at boundary: at Dec 26 21:50Z, a real new cycle (Jan 2 21:52:26Z, 0.95)
+      // must NOT be reverted by a stale lagging reading from Dec 26 21:52:26Z!
+      const boundaryNow = Date.parse('2026-12-26T21:50:00Z');
+      const nextWeekReset = '2027-01-02T21:52:26Z';
+      saved.accounts['acct-consumed-heal'].buckets.google.windows.weekly = {
+        resetMs: Date.parse(nextWeekReset),
+        openedAt: Date.parse(nextWeekReset) - 7 * 86400_000,
+        lastRemaining: 0.95,
+        hasSubPercentPrecision: true,
+        liveUnits: 100,
+        lastTickUnits: 100,
+        observedUnits: 100,
+        observedDeltaQ: 0.05,
+        observedRawTokens: 10_000_000,
+        pendingRawTokens: 0,
+        byModel: {},
+        pendingByModel: {},
+      };
+      fs.writeFileSync(ledgerPath, JSON.stringify(saved));
+
+      getQuotaCapacityEstimates(
+        { session_id: 's-lag', model: { id: 'gemini-4-neon-xhigh', display_name: 'Gemini 4 Neon (XHigh)' } },
+        { accountKey: 'acct-consumed-heal', sessionStartedAt: boundaryNow - 3600_000 },
+        makeQuotaData(boundaryNow, {
+          google5h: { remainingFraction: 0.90, resetTime: reset5h },
+          googleWeek: { remainingFraction: 0.83, resetTime: realWeekReset },
+        }),
+        { tierName: 'Google AI Ultra' },
+        { rootDir: () => dir, now: () => boundaryNow }
+      );
+
+      const afterLag = JSON.parse(fs.readFileSync(ledgerPath, 'utf8'));
+      assert.equal(afterLag.accounts['acct-consumed-heal'].buckets.google.windows.weekly.resetMs, Date.parse(nextWeekReset));
+      assert.equal(afterLag.accounts['acct-consumed-heal'].buckets.google.windows.weekly.lastRemaining, 0.95);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

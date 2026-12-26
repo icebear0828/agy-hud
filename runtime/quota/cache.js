@@ -12,6 +12,11 @@ const PROVIDER_WINDOW_JITTER_MS = {
   fiveHour: 5 * 60 * 1000,
   weekly: 30 * 60 * 1000,
 };
+const PROVIDER_WINDOW_DURATION_MS = {
+  fiveHour: 5 * 60 * 60 * 1000,
+  weekly: 7 * 24 * 60 * 60 * 1000,
+};
+const SAME_CYCLE_MONOTONIC_TTL_MS = 2 * 60 * 1000;
 
 function isCachePayloadFresh(raw) {
   return raw &&
@@ -122,12 +127,14 @@ function mergeProviderQuota(prev, incoming, now = Date.now()) {
       for (const [winKey, winVal] of Object.entries(incProvider)) {
         if (winVal && typeof winVal === 'object' && !isObservationExpired(winVal, now)) {
           const prevWin = windows[winKey];
+          const stampWin = (val) => ({ ...val, observedAt: now });
           if (!winVal.resetTime && prevWin?.resetTime && !isObservationExpired(prevWin, now)) {
-            windows[winKey] = { ...winVal, resetTime: prevWin.resetTime };
+            windows[winKey] = stampWin({ ...winVal, resetTime: prevWin.resetTime });
           } else if (prevWin && prevWin.resetTime && winVal.resetTime) {
             const prevResetMs = Date.parse(prevWin.resetTime);
             const incResetMs = Date.parse(winVal.resetTime);
             const jitterMs = PROVIDER_WINDOW_JITTER_MS[winKey] || PROVIDER_WINDOW_JITTER_MS.fiveHour;
+            const durationMs = PROVIDER_WINDOW_DURATION_MS[winKey] || PROVIDER_WINDOW_DURATION_MS.fiveHour;
             if (Number.isFinite(prevResetMs) && prevResetMs > 0 && Number.isFinite(incResetMs) && incResetMs > 0) {
               const prevRem = typeof prevWin.remainingFraction === 'number' && Number.isFinite(prevWin.remainingFraction)
                 ? prevWin.remainingFraction
@@ -137,28 +144,41 @@ function mergeProviderQuota(prev, incoming, now = Date.now()) {
                 : null;
               const prevIsConsumed = prevRem !== null && prevRem < 1 - 1e-6;
               const incIsFull = incRem !== null && incRem >= 1 - 1e-6;
+              const prevObservedAt = typeof prevWin.observedAt === 'number' && Number.isFinite(prevWin.observedAt)
+                ? prevWin.observedAt
+                : null;
+              const prevIsFresh = prevObservedAt === null || (now - prevObservedAt) <= SAME_CYCLE_MONOTONIC_TTL_MS;
 
               // Ignore transient synthetic 100% / far-future resetTime readings (e.g. backend/reload
               // default `1.0 / now+7d`) while an active consumed cycle still has > jitterMs before expiry.
               if (incResetMs > prevResetMs + jitterMs && prevIsConsumed && incIsFull && prevResetMs > now + jitterMs) {
                 continue;
               }
-              // Ignore stale earlier-cycle readings only when the cached newer cycle has real consumption;
-              // if the cached far-future entry is an unconsumed 100% placeholder, allow a real non-expired
-              // reading to overwrite and self-heal it immediately.
-              if (incResetMs < prevResetMs - jitterMs && prevIsConsumed) {
-                continue;
+              // Ignore stale earlier-cycle readings ONLY at a genuine rollover boundary (incoming
+              // cycle is near expiry, cached cycle is a plausible +1-cycle rollover with consumption,
+              // and cached observation is still fresh). Otherwise allow a real non-expired earlier
+              // reading to overwrite and self-heal poisoned future caches (even when prevRem < 1.0)
+              // or upstream schedule changes immediately.
+              if (incResetMs < prevResetMs - jitterMs) {
+                const isAtRolloverBoundary = incResetMs <= (now + jitterMs);
+                const isPlausibleRolloverGap =
+                  (prevResetMs - incResetMs) >= (durationMs - jitterMs) &&
+                  prevResetMs <= (now + durationMs + jitterMs);
+                if (prevIsConsumed && prevIsFresh && isAtRolloverBoundary && isPlausibleRolloverGap) {
+                  continue;
+                }
               }
               // Within the same cycle, ignore stale higher remainingFraction from idle terminals
-              // or lagging server replicas.
+              // or lagging server replicas while the cached lower value is still fresh (<= 2m).
+              // Once stale (> 2m), accept genuine upward server adjustments / refunds / banked resets.
               const sameCycle = Math.abs(incResetMs - prevResetMs) <= jitterMs;
-              if (sameCycle && prevRem !== null && incRem !== null && incRem > prevRem) {
+              if (sameCycle && prevIsFresh && prevRem !== null && incRem !== null && incRem > prevRem) {
                 continue;
               }
             }
-            windows[winKey] = winVal;
+            windows[winKey] = stampWin(winVal);
           } else {
-            windows[winKey] = winVal;
+            windows[winKey] = stampWin(winVal);
           }
         }
       }

@@ -425,11 +425,12 @@ describe('quota / cache', () => {
       assert.equal(healed.google.weekly.remainingFraction, 0.46586826);
       assert.equal(healed.google.weekly.resetTime, realWeekReset);
 
-      // 3. After a genuine rollover WITH consumption (0.95 / Dec 19), a stale earlier-cycle
-      //    non-expired reading is still rejected
+      // 3. After a genuine rollover WITH consumption (0.95 / Dec 19) at the rollover boundary,
+      //    a stale earlier-cycle non-expired reading from a lagging terminal is still rejected
+      const rolloverNow = Date.parse('2026-12-12T21:50:00Z'); // 2m before Dec 12 21:52:26Z
       const realNewCyclePrev = {
         google: {
-          weekly: { remainingFraction: 0.95, resetTime: '2026-12-19T21:52:26Z' },
+          weekly: { remainingFraction: 0.95, resetTime: '2026-12-19T21:52:26Z', observedAt: rolloverNow - 30_000 },
         },
       };
       const staleEarlierCycle = {
@@ -437,9 +438,62 @@ describe('quota / cache', () => {
           weekly: { remainingFraction: 0.46586826, resetTime: realWeekReset },
         },
       };
-      const keptNew = mergeProviderQuota(realNewCyclePrev, staleEarlierCycle, now + 60_000);
+      const keptNew = mergeProviderQuota(realNewCyclePrev, staleEarlierCycle, rolloverNow);
       assert.equal(keptNew.google.weekly.remainingFraction, 0.95);
       assert.equal(keptNew.google.weekly.resetTime, '2026-12-19T21:52:26Z');
+    });
+
+    test('mergeProviderQuota self-heals a poisoned consumed far-future weekly cache from live earlier stdin', () => {
+      // Exact production regression: cache holds a consumed (< 100%) far-future Dec 30 entry,
+      // while live agy stdin reports the real active Dec 26 weekly window.
+      const now = Date.parse('2026-12-26T19:52:37Z');
+      const poisonedPrev = {
+        google: {
+          weekly: { remainingFraction: 0.6971624, resetTime: '2026-12-30T22:15:00Z' },
+          fiveHour: { remainingFraction: 0.8940493, resetTime: '2026-12-26T23:33:00Z' },
+        },
+      };
+      const liveStdin = {
+        google: {
+          weekly: { remainingFraction: 0.83199048, resetTime: '2026-12-26T21:52:26Z' },
+          fiveHour: { remainingFraction: 0.89826506, resetTime: '2026-12-26T23:33:00Z' },
+        },
+      };
+
+      const healed = mergeProviderQuota(poisonedPrev, liveStdin, now);
+      assert.equal(healed.google.weekly.remainingFraction, 0.83199048);
+      assert.equal(healed.google.weekly.resetTime, '2026-12-26T21:52:26Z');
+
+      // Even within 30m of Dec 26 expiry, a 4-day gap (Dec 26 -> Dec 30) is NOT a 7d rollover
+      // and must still self-heal.
+      const nearExpiryNow = Date.parse('2026-12-26T21:40:00Z');
+      const healedNearExpiry = mergeProviderQuota(poisonedPrev, liveStdin, nearExpiryNow);
+      assert.equal(healedNearExpiry.google.weekly.remainingFraction, 0.83199048);
+      assert.equal(healedNearExpiry.google.weekly.resetTime, '2026-12-26T21:52:26Z');
+    });
+
+    test('mergeProviderQuota accepts genuine same-cycle upward quota adjustments after fresh monotonic TTL expires', () => {
+      const t0 = Date.parse('2026-12-26T19:52:37Z');
+      const resetWeek = '2026-12-26T21:52:26Z';
+      const prev = {
+        google: {
+          weekly: { remainingFraction: 0.82672494, resetTime: resetWeek, observedAt: t0 },
+        },
+      };
+      const upwardLive = {
+        google: {
+          weekly: { remainingFraction: 0.83199048, resetTime: resetWeek },
+        },
+      };
+
+      // Within 2m fresh window: still guarded against stale sibling terminal lag
+      const guarded = mergeProviderQuota(prev, upwardLive, t0 + 30_000);
+      assert.equal(guarded.google.weekly.remainingFraction, 0.82672494);
+
+      // After 2m TTL: real server upward adjustment / refund / banked reset must be accepted
+      const updated = mergeProviderQuota(prev, upwardLive, t0 + 3 * 60_000);
+      assert.equal(updated.google.weekly.remainingFraction, 0.83199048);
+      assert.equal(updated.google.weekly.resetTime, resetWeek);
     });
 
     test('writeCache creates missing parent dir, ignores past resetTime, and considers providerQuota resetTime', () => {

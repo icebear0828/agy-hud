@@ -176,9 +176,15 @@ function parseQuotaSummary(data) {
     else if (displayName.includes('claude') || displayName.includes('3p')) groupFallbackTarget = 'claude';
 
     for (const b of buckets) {
-      if (!b || typeof b.resetTime !== 'string') continue;
-      const ts = Date.parse(b.resetTime);
-      if (!Number.isFinite(ts) || ts <= 0) continue;
+      if (!b || typeof b !== 'object') continue;
+      const rawResetTime = typeof b.resetTime === 'string' ? b.resetTime.trim() : null;
+      const ts = rawResetTime ? Date.parse(rawResetTime) : Number.NaN;
+      if (rawResetTime !== null && !Number.isFinite(ts)) continue;
+      const hasValidResetTime = Boolean(rawResetTime && ts > 0);
+      const hasNumericFraction = typeof b.remainingFraction === 'number' && Number.isFinite(b.remainingFraction);
+      // Reject empty entries; Proto3 may omit a default 0 remainingFraction only when a valid resetTime is present.
+      if (!hasNumericFraction && !hasValidResetTime) continue;
+
       const bucketId = typeof b.bucketId === 'string' ? b.bucketId : '';
       const bucketIdLower = bucketId.toLowerCase();
       let target = null;
@@ -194,15 +200,15 @@ function parseQuotaSummary(data) {
       else if (windowRaw === '5h' || bucketIdLower.includes('5h') || bucketIdLower.includes('fivehour')) winType = 'fiveHour';
       else continue;
       // Proto3 may omit a default 0 remainingFraction.
-      let rf = typeof b.remainingFraction === 'number' ? b.remainingFraction : 0;
-      if (!Number.isFinite(rf) || rf < 0) rf = 0;
+      let rf = hasNumericFraction ? b.remainingFraction : 0;
+      if (rf < 0) rf = 0;
       if (rf > 1) rf = 1;
 
       const existing = result[target][winType];
       if (!existing || rf < existing.remainingFraction) {
         result[target][winType] = {
           remainingFraction: rf,
-          resetTime: b.resetTime,
+          ...(hasValidResetTime ? { resetTime: rawResetTime } : {}),
         };
         hasAny = true;
       }
@@ -326,6 +332,42 @@ async function fetchUserQuotaSummaryFromCloud(accessToken, injectedConfig, exter
 }
 
 /**
+ * Derive fallback provider-level windows from non-image fetchAvailableModels entries
+ * so providers omitted by retrieveUserQuotaSummary still update cached providerQuota.
+ * @param {Array} models
+ * @param {number} [now]
+ * @returns {Object|null}
+ */
+function deriveProviderQuotaFromModels(models, now = Date.now()) {
+  if (!Array.isArray(models) || models.length === 0) return null;
+  const result = {};
+  for (const m of models) {
+    if (!m || !m.id) continue;
+    if (/image/i.test(m.id) || /image/i.test(m.displayName || '') || /^tab_/i.test(m.id)) continue;
+    const isArgon = /argon/i.test(m.id) || /argon/i.test(m.displayName || '');
+    const isGoogle = !isArgon && (m.modelProvider === 'MODEL_PROVIDER_GOOGLE' || /gemini/i.test(m.id) || /gemini/i.test(m.displayName || ''));
+    const isClaude = m.modelProvider === 'MODEL_PROVIDER_ANTHROPIC' || /claude/i.test(m.id) || /claude/i.test(m.displayName || '') || /gpt/i.test(m.id) || /gpt/i.test(m.displayName || '');
+    const key = isArgon ? 'argon' : isGoogle ? 'google' : isClaude ? 'claude' : null;
+    if (!key) continue;
+
+    for (const winType of ['fiveHour', 'weekly']) {
+      const obs = m.windows?.[winType];
+      if (!obs || isObservationExpired(obs, now)) continue;
+      if (typeof obs.remainingFraction !== 'number' || !Number.isFinite(obs.remainingFraction)) continue;
+      if (!result[key]) result[key] = {};
+      const existing = result[key][winType];
+      if (!existing || obs.remainingFraction < existing.remainingFraction) {
+        result[key][winType] = {
+          remainingFraction: obs.remainingFraction,
+          ...(isValidResetTime(obs.resetTime) ? { resetTime: obs.resetTime } : {}),
+        };
+      }
+    }
+  }
+  return Object.keys(result).length > 0 ? result : null;
+}
+
+/**
  * Fetch quota data from the cloud API.
  * loadCodeAssist no longer returns cloudaicompanionProject; fetchAvailableModels
  * accepts an empty body and returns quota directly.
@@ -395,10 +437,30 @@ async function fetchQuotaFromCloud(accessToken) {
   }
   // Enrich with summary if available; never fail the whole call if summary fetch errors.
   try {
+    const now = Date.now();
     const summary = await summaryPromise;
     if (summary) {
-      normalized = enrichModelsWithQuotaSummary(normalized, summary, Date.now());
-      normalized.providerQuota = summary;
+      normalized = enrichModelsWithQuotaSummary(normalized, summary, now);
+    }
+    const derived = deriveProviderQuotaFromModels(normalized, now);
+    if (summary || derived) {
+      const combined = {};
+      const providers = new Set([
+        ...(derived ? Object.keys(derived) : []),
+        ...(summary ? Object.keys(summary) : []),
+      ]);
+      for (const provider of providers) {
+        const mergedWins = {
+          ...(derived?.[provider] || {}),
+          ...(summary?.[provider] || {}),
+        };
+        if (Object.keys(mergedWins).length > 0) {
+          combined[provider] = mergedWins;
+        }
+      }
+      if (Object.keys(combined).length > 0) {
+        normalized.providerQuota = combined;
+      }
     }
   } catch {
     /* graceful downgrade: return models-only */
@@ -416,6 +478,7 @@ module.exports = {
   fetchQuotaFromCloud,
   // new helpers exported for testing / reuse
   parseQuotaSummary,
+  deriveProviderQuotaFromModels,
   enrichModelsWithQuotaSummary,
   fetchUserQuotaSummaryFromCloud,
 };

@@ -208,6 +208,64 @@ describe('quota / cloud', () => {
       }
     });
 
+    test('fills missing providerQuota windows from non-image fetchAvailableModels when retrieveUserQuotaSummary omits Gemini group', async () => {
+      const originalFetch = globalThis.fetch;
+      const fiveHourReset = new Date(Date.now() + 3 * 3600_000).toISOString();
+      const summaryOnlyClaude = {
+        groups: [{
+          displayName: 'Claude and GPT models',
+          buckets: [
+            { bucketId: '3p-weekly', window: 'weekly', remainingFraction: 1 },
+            { bucketId: '3p-5h', window: '5h', remainingFraction: 1 },
+          ],
+        }],
+      };
+      globalThis.fetch = async (url) => {
+        if (String(url).includes('retrieveUserQuotaSummary')) {
+          return { ok: true, status: 200, json: async () => summaryOnlyClaude };
+        }
+        if (String(url).includes('fetchAvailableModels')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              agentModelSorts: [{ groups: [{ modelIds: ['claude-opus-5-5-high'] }] }],
+              tieredModelIds: { flashLite: ['gemini-3.5-flash-lite'] },
+              models: {
+                'claude-opus-5-5-high': {
+                  displayName: 'Claude Opus 5.5 (High)',
+                  modelProvider: 'MODEL_PROVIDER_ANTHROPIC',
+                  quotaInfo: { remainingFraction: 1, resetTime: new Date(Date.now() + 5 * 3600_000).toISOString() },
+                },
+                'gemini-3.5-flash-lite': {
+                  displayName: 'Gemini 3.5 Flash Lite',
+                  modelProvider: 'MODEL_PROVIDER_GOOGLE',
+                  quotaInfo: { remainingFraction: 0.89, resetTime: fiveHourReset },
+                },
+                'gemini-3.1-flash-image': {
+                  displayName: 'Gemini 3.1 Flash Image',
+                  modelProvider: 'MODEL_PROVIDER_GOOGLE',
+                  quotaInfo: { remainingFraction: 0.1, resetTime: fiveHourReset },
+                },
+              },
+            }),
+          };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      };
+
+      try {
+        const quotas = await fetchQuotaFromCloud('token');
+        assert.equal(quotas.providerQuota?.claude?.weekly?.remainingFraction, 1);
+        assert.equal(quotas.providerQuota?.claude?.fiveHour?.remainingFraction, 1);
+        assert.equal(quotas.providerQuota?.google?.fiveHour?.remainingFraction, 0.89, 'must fill google 5h from non-image model when summary omits Gemini');
+        assert.equal(quotas.providerQuota?.google?.fiveHour?.resetTime, fiveHourReset);
+        assert.equal(quotas.providerQuota?.google?.weekly, undefined, 'must not fabricate unobserved weekly window');
+      } finally {
+        globalThis.fetch = originalFetch;
+      }
+    });
+
     test('aborts in-flight summaryPromise when fetchAvailableModels fails early', async () => {
       const originalFetch = globalThis.fetch;
       let summarySignal = null;
@@ -467,6 +525,33 @@ describe('quota / cloud', () => {
       assert.equal(parsed.google.weekly.remainingFraction, 0.72);
       assert.ok(parsed?.argon, 'argon bucket must be classified to argon');
       assert.equal(parsed.argon.weekly.remainingFraction, 0.55);
+    });
+
+    test('parses idle 100% buckets that omit resetTime while rejecting empty entries', () => {
+      const parsed = parseQuotaSummary({
+        groups: [
+          {
+            displayName: 'Claude and GPT models',
+            buckets: [
+              { bucketId: '3p-weekly', window: 'weekly', remainingFraction: 1 },
+              { bucketId: '3p-5h', window: '5h', remainingFraction: 1 },
+            ],
+          },
+          {
+            displayName: 'Gemini Models',
+            buckets: [
+              { bucketId: 'gemini-weekly', window: 'weekly' }, // neither fraction nor resetTime -> ignore
+            ],
+          },
+        ],
+      });
+
+      assert.ok(parsed?.claude, 'idle claude buckets without resetTime must be parsed');
+      assert.equal(parsed.claude.weekly.remainingFraction, 1);
+      assert.equal(parsed.claude.weekly.resetTime, undefined);
+      assert.equal(parsed.claude.fiveHour.remainingFraction, 1);
+      assert.equal(parsed.claude.fiveHour.resetTime, undefined);
+      assert.equal(parsed.google, undefined, 'empty bucket without fraction or resetTime must be skipped');
     });
   });
 

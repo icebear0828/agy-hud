@@ -788,19 +788,27 @@ function foldObservationIntoLedger(ledger, observation) {
         if (!reading || !Number.isFinite(reading.remainingFraction)) continue;
         const prevWin = bucketState.windows[winType];
         const jitterMs = WINDOW_JITTER_MS[winType] || WINDOW_JITTER_MS.fiveHour;
+        const durationMs = WINDOW_DURATION_MS[winType] || WINDOW_DURATION_MS.fiveHour;
         const prevResetMs = prevWin ? parseResetMs(prevWin.resetMs ?? prevWin.resetTime) : null;
         const newResetMs = parseResetMs(reading.resetTime);
-        const prevIsUnconsumedPlaceholder = Boolean(
+        const isEarlierNonExpiredReset = Boolean(
           prevWin &&
           prevResetMs !== null &&
           newResetMs !== null &&
           newResetMs > now &&
-          newResetMs < prevResetMs - jitterMs &&
-          (!Number.isFinite(prevWin.lastRemaining) || prevWin.lastRemaining >= 1 - 1e-6) &&
-          (Number(prevWin.observedDeltaQ) || 0) <= 0
+          newResetMs < prevResetMs - jitterMs
         );
+        const isStaleEarlierAtRollover = Boolean(
+          isEarlierNonExpiredReset &&
+          Number.isFinite(prevWin.lastRemaining) &&
+          prevWin.lastRemaining < 1 - 1e-6 &&
+          newResetMs <= now + jitterMs &&
+          (prevResetMs - newResetMs) >= (durationMs - jitterMs) &&
+          prevResetMs <= now + durationMs + jitterMs
+        );
+        const shouldHealBackwardReset = isEarlierNonExpiredReset && !isStaleEarlierAtRollover;
 
-        if (!prevWin || prevIsUnconsumedPlaceholder) {
+        if (!prevWin || shouldHealBackwardReset) {
           bucketState.windows[winType] = createEmptyWindowState(reading, winType, now);
           windowNewlyCreated[`${bKey}:${winType}`] = true;
           changed = true;
