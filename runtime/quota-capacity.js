@@ -30,6 +30,7 @@ const MAX_BRAIN_FILES_PER_ACCOUNT = 500;
 const PRIOR_EMA_ALPHA = 0.4;
 const SHRINKAGE_THRESHOLD_DELTA_Q = 0.05;
 const UPWARD_JITTER_TOLERANCE = 0.02;
+const SAME_CYCLE_MONOTONIC_TTL_MS = 2 * 60 * 1000; // Match mergeProviderQuota's stale-reading guard.
 
 const WINDOW_DURATION_MS = {
   fiveHour: 5 * 60 * 60 * 1000,
@@ -439,6 +440,7 @@ function extractBucketWindows(quotaData, now = Date.now()) {
           remainingFraction: clamp(0, 1, win.remainingFraction),
           resetTime: win.resetTime || null,
           observedAt: Number.isFinite(win.observedAt) ? win.observedAt : now,
+          providerObservedAt: win.observedAt,
         };
         hasAny = true;
       }
@@ -514,6 +516,7 @@ function createEmptyWindowState(reading, windowType, now) {
     resetMs,
     openedAt,
     lastRemaining: currRem,
+    lastRemainingAt: reading.observedAt ?? now,
     hasSubPercentPrecision: hasSubPercentPrecision(currRem),
     liveUnits: 0,
     lastTickUnits: 0,
@@ -1110,6 +1113,11 @@ function foldObservationIntoLedger(ledger, observation) {
 
         const currRemaining = clamp(0, 1, reading.remainingFraction);
         const dQ = win.lastRemaining - currRemaining;
+        if (win.lastRemainingAt == null) {
+          // Older ledgers need a baseline before accepting an upward adjustment.
+          win.lastRemainingAt = now;
+          changed = true;
+        }
 
         if (dQ > 0) {
           const tickUnits = Math.max(0, (win.liveUnits || 0) - (win.lastTickUnits || 0));
@@ -1123,9 +1131,21 @@ function foldObservationIntoLedger(ledger, observation) {
           }
           // Always advance lastRemaining (external burn when tickUnits === 0 does not pollute observedDeltaQ).
           win.lastRemaining = currRemaining;
+          win.lastRemainingAt = reading.observedAt ?? now;
+          changed = true;
+        } else if (
+          dQ < 0 && winResetMs !== null && readingResetMs === winResetMs &&
+          Number.isFinite(reading.providerObservedAt) &&
+          reading.providerObservedAt - win.lastRemainingAt > SAME_CYCLE_MONOTONIC_TTL_MS
+        ) {
+          // A top-up masks the pending spend. Keep calibrated samples and start the next tick here.
+          win.lastRemaining = currRemaining;
+          win.lastRemainingAt = reading.providerObservedAt;
+          win.lastTickUnits = win.liveUnits;
+          win.pendingRawTokens = 0;
+          win.pendingByModel = {};
           changed = true;
         }
-        // Upward jitter <= 0.02 is silently ignored (no negative dQ, no rollover).
       }
     }
   }

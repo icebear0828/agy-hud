@@ -349,6 +349,66 @@ describe('quota-capacity / core math & model switching', () => {
 });
 
 describe('quota-capacity / cache-lag, external burn & noise floor', () => {
+  for (const [window, key, hours] of [['fiveHour', 'google5h', 5], ['weekly', 'googleWeek', 168]]) {
+    test(`${window} accepts a same-cycle provider top-up without counting pending spend twice`, () => {
+      const dir = makeTmpDir();
+      try {
+        const t0 = 1_700_000_000_000;
+        const resetTime = new Date(t0 + hours * 3600_000).toISOString();
+        const tick = (seconds, remainingFraction, input, observedAt = t0 + seconds * 1000) =>
+          getQuotaCapacityEstimates(
+            { session_id: 's1', model: { id: 'gemini-4-neon-xhigh' }, context_window: { total_input_tokens: input, total_output_tokens: 0 } },
+            { accountKey: 'acct', sessionStartedAt: t0 },
+            makeQuotaData(t0, { [key]: { remainingFraction, resetTime, observedAt } }),
+            {},
+            { rootDir: () => dir, now: () => t0 + seconds * 1000 }
+          )[window];
+
+        tick(0, 0.83, 0);
+        const base = tick(10, 0.78, 5_000_000);
+        // The guard uses the original observation time, even when replayed later.
+        assert.equal(tick(130, 0.99, 5_100_000).remainingFraction, 0.78);
+        assert.equal(tick(180, 0.99, 5_100_000, t0 + 30_000).remainingFraction, 0.78);
+        const restored = tick(190, 0.99, 5_100_000);
+        assert.equal(restored.remainingFraction, 0.99);
+        assert.equal(restored.remainingUsd, base.totalUsd * 0.99);
+        assert.equal(restored.remainingTokens, 99_000_000);
+        assert.equal(restored.observedDeltaQ, base.observedDeltaQ);
+
+        const next = tick(200, 0.98, 6_100_000);
+        assert.equal(next.totalUsd, base.totalUsd);
+        assert.equal(next.remainingTokens, 98_000_000);
+        const ledger = JSON.parse(fs.readFileSync(getQuotaCapacityLedgerPath(dir), 'utf8'));
+        const win = ledger.accounts.acct.buckets.google.windows[window];
+        assert.equal(win.observedRawTokens, 6_000_000);
+        assert.equal(win.byModel['gemini-4-neon'].in, 6_000_000);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  }
+
+  test('legacy ledgers wait for a timestamped provider reading before accepting a top-up', () => {
+    const t0 = 1_700_000_000_000;
+    const resetTime = new Date(t0 + 6 * 86400_000).toISOString();
+    const win = { resetMs: Date.parse(resetTime), lastRemaining: 0.78, liveUnits: 0 };
+    const ledger = { version: 4, accounts: { acct: {
+      lastSeenAt: t0, buckets: { google: { windows: { weekly: win } } },
+    } } };
+    const tick = (now, data) => foldObservationIntoLedger(ledger, {
+      now, accountKey: 'acct', bucketWindows: extractBucketWindows(data, now),
+    });
+    const topUp = { remainingFraction: 0.99, resetTime, observedAt: t0 };
+    tick(t0, makeQuotaData(t0, { googleWeek: topUp }));
+    assert.equal(win.lastRemaining, 0.78);
+    const later = t0 + 180_000;
+    tick(later, makeQuotaData(later, { googleWeek: { remainingFraction: 0.99, resetTime } }));
+    tick(later, [{ id: 'gemini-4-neon', windows: { weekly: { ...topUp, observedAt: later } } }]);
+    assert.equal(win.lastRemaining, 0.78);
+    tick(later, makeQuotaData(later, { googleWeek: { ...topUp, observedAt: later } }));
+    assert.equal(win.lastRemaining, 0.99);
+  });
+
   test('cache-lag matched-endpoint sampling avoids overestimation and subtracts unreconciled units', () => {
     const dir = makeTmpDir();
     try {
